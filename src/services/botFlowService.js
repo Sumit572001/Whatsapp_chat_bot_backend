@@ -1,0 +1,513 @@
+const { WhatsAppService, broadcastEvent } = require('./whatsappService');
+const AIService = require('./aiService');
+const db = require('../database/db');
+const config = require('../config/config');
+const defaultBotFlow = require('../config/defaultBotFlow');
+
+// In-memory user conversational session state
+// Maps phone number -> { state: 'IDLE' | 'AWAITING_TICKET_DETAILS', temp: {} }
+const userSessions = new Map();
+
+class BotFlowService {
+  /**
+   * Helper to retrieve active bot flow configuration (from MongoDB or default)
+   */
+  static getFlowConfig() {
+    try {
+      const raw = db.getSetting('bot_flows_config');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          const defaultSectionsMap = new Map((defaultBotFlow.sections || []).map(s => [s.id, s]));
+          const mergedSections = (Array.isArray(parsed.sections) ? parsed.sections : defaultBotFlow.sections).map(s => {
+            const defSec = defaultSectionsMap.get(s.id);
+            const defaultBtns = defSec?.buttons || [
+              { id: 'sec_projects', title: '🏢 Our Projects' },
+              { id: 'btn_menu_more', title: '📋 Main Menu' }
+            ];
+            return {
+              ...s,
+              buttons: Array.isArray(s.buttons) && s.buttons.length > 0 ? s.buttons : defaultBtns
+            };
+          });
+
+          return {
+            welcome: { ...defaultBotFlow.welcome, ...(parsed.welcome || {}) },
+            sections: mergedSections
+          };
+        }
+      }
+    } catch (e) {
+      console.error('[BotFlow] Error parsing bot flow config:', e);
+    }
+    return defaultBotFlow;
+  }
+
+  /**
+   * Process incoming WhatsApp message
+   */
+  static async handleIncomingMessage({ from, text, interactiveId, userName = 'Customer', rawPayload = null }) {
+    const phone = String(from).replace(/[^0-9]/g, '');
+
+    // 1. Ensure user exists in DB
+    const user = db.upsertUser(phone, userName);
+
+    // 2. Save user message in conversation history
+    const userMsg = db.addMessage({
+      phone,
+      userName: user.name || userName,
+      message: text || interactiveId || '[Interactive Selection]',
+      sender: 'user',
+      msgType: interactiveId ? 'interactive_reply' : 'text',
+      rawPayload
+    });
+
+    // Notify connected admin dashboard / simulator clients in real-time
+    broadcastEvent('new_message', {
+      phone,
+      message: userMsg
+    });
+
+    // 3. Check if Human Agent Takeover is active
+    if (user.is_human_takeover) {
+      console.log(`[BotFlow] Human takeover active for ${phone}. Skipping auto-reply.`);
+      return { handled: true, mode: 'human_takeover' };
+    }
+
+    // 4. Retrieve or initialize user session
+    let session = userSessions.get(phone);
+    if (!session) {
+      session = { state: 'IDLE', temp: {} };
+      userSessions.set(phone, session);
+    }
+
+    const cleanInput = (text || '').trim().toLowerCase();
+    const actionId = interactiveId || '';
+    const flowConfig = this.getFlowConfig();
+
+    // 5. Welcome / Greetings Triggers (e.g. "Hi", "Hello", "Hey", "Namaste", "Menu")
+    const welcomeTriggers = (flowConfig.welcome?.triggers || defaultBotFlow.welcome.triggers)
+      .map(t => String(t).trim().toLowerCase());
+
+    if (
+      welcomeTriggers.includes(cleanInput) ||
+      actionId === 'btn_menu' ||
+      actionId === 'btn_restart'
+    ) {
+      session.state = 'IDLE';
+      session.temp = {};
+      return await this.sendWelcomeMenu(phone, user.name);
+    }
+
+    // 6. Guided step (e.g., ticket submission)
+    if (session.state === 'AWAITING_TICKET_DETAILS') {
+      return await this.processTicketSubmission(phone, text, user.name, session);
+    }
+
+    // 7. Interactive Button / List Click Actions
+    if (actionId) {
+      return await this.handleActionClick(phone, actionId, user.name, session);
+    }
+
+    // 8. Custom Admin Section Keyword Triggers (Dynamic Sections)
+    const sections = flowConfig.sections || defaultBotFlow.sections;
+    if (cleanInput) {
+      for (const sec of sections) {
+        if (Array.isArray(sec.keywords) && sec.keywords.length > 0) {
+          const matched = sec.keywords.some(kw => {
+            const cleanKw = String(kw).trim().toLowerCase();
+            return cleanKw.length > 0 && cleanInput.includes(cleanKw);
+          });
+
+          if (matched) {
+            if (sec.replyType === 'projects_list') return await this.sendProjectsList(phone);
+            if (sec.replyType === 'status_overview') return await this.sendProjectStatusOverview(phone);
+            if (sec.replyType === 'site_visit') return await this.startSiteVisitBooking(phone);
+            if (sec.replyType === 'raise_query') return await this.startRaiseQueryFlow(phone);
+
+            // Standard text reply for custom section
+            const replyButtons = Array.isArray(sec.buttons) && sec.buttons.length > 0
+              ? sec.buttons.slice(0, 3)
+              : [
+                  { id: 'sec_projects', title: '🏢 Our Projects' },
+                  { id: 'btn_menu_more', title: '📋 Main Menu' }
+                ];
+
+            await WhatsAppService.sendInteractiveButtons(
+              phone,
+              sec.reply,
+              replyButtons,
+              sec.title || 'Nyati Assistant',
+              'Nyati Group',
+              {
+                userName: user.name,
+                sender: 'bot',
+                mediaUrl: sec.mediaUrl || null
+              }
+            );
+            return { handled: true, mode: 'custom_section_keyword', rule: sec.title };
+          }
+        }
+      }
+    }
+
+    // 9. Step 2 — Gemini AI Document Fallback (Priority 2 - Out-of-the-Box Queries)
+    // Identify active project context from session or query tokens:
+    let activeProjectId = session.activeProjectId || null;
+
+    const allProjects = db.getAllProjects();
+    for (const p of allProjects) {
+      const pNameLower = p.name.toLowerCase();
+      const pCodeLower = p.code.toLowerCase();
+      const tokens = pNameLower.split(/\s+/).filter(t => t.length > 3 && t !== 'nyati' && t !== 'luxury' && t !== 'estate' && t !== 'towers');
+      if (
+        cleanInput.includes(pNameLower) ||
+        cleanInput.includes(pCodeLower) ||
+        tokens.some(t => cleanInput.includes(t))
+      ) {
+        activeProjectId = p.id;
+        session.activeProjectId = p.id;
+        break;
+      }
+    }
+
+    const history = db.getConversationHistory(phone, 6);
+    const aiResponse = await AIService.generateReply(text, phone, history, activeProjectId);
+
+    // Step 3 — Return to Standard Flow:
+    // Send response via WhatsApp with quick interactive buttons so customer can resume standard flow
+    await WhatsAppService.sendInteractiveButtons(
+      phone,
+      aiResponse.text,
+      [
+        { id: 'sec_projects', title: '🏢 Our Projects' },
+        { id: 'sec_visit', title: '🚗 Book Site Visit' },
+        { id: 'btn_menu_more', title: '📋 Main Menu' }
+      ],
+      'Nyati AI Assistant',
+      'Select an option or type your question',
+      {
+        userName: user.name,
+        sender: 'bot'
+      }
+    );
+
+    // Ensure session state remains intact so subsequent messages work with normal flow
+    session.state = 'IDLE';
+
+    return { 
+      handled: true, 
+      mode: 'gemini_document_fallback', 
+      provider: aiResponse.provider, 
+      activeProjectId 
+    };
+  }
+
+  /**
+   * 1. Send Welcome Message + Interactive Quick Buttons / Menu
+   */
+  static async sendWelcomeMenu(phone, customerName = 'Customer') {
+    const flowConfig = this.getFlowConfig();
+    const welcome = flowConfig.welcome || defaultBotFlow.welcome;
+
+    let body = welcome.message || `Namaste! Welcome to *Nyati Group*! 🏗️\n\nI am your 24/7 AI-Powered Construction & Real Estate Assistant.\n\nPlease choose an option below or type any question:`;
+
+    // Dynamic {name} placeholder replacement
+    const nameToDisplay = customerName && customerName !== 'Customer' ? customerName : '';
+    body = body.replace(/\{name\}/g, nameToDisplay).trim();
+
+    const buttons = Array.isArray(welcome.buttons) && welcome.buttons.length > 0
+      ? welcome.buttons.slice(0, 3)
+      : defaultBotFlow.welcome.buttons;
+
+    await WhatsAppService.sendInteractiveButtons(
+      phone,
+      body,
+      buttons,
+      welcome.header || '🏗️ Nyati Real Estate Services',
+      welcome.footer || 'Select an option or type your query',
+      {
+        userName: customerName,
+        sender: 'bot',
+        mediaUrl: welcome.mediaUrl || null
+      }
+    );
+
+    return { handled: true, flow: 'welcome' };
+  }
+
+  /**
+   * Send Full Interactive List Menu (Lists all dynamic sections)
+   */
+  static async sendFullListMenu(phone) {
+    const flowConfig = this.getFlowConfig();
+    const sectionsList = flowConfig.sections || defaultBotFlow.sections;
+
+    const rows = sectionsList.map(s => ({
+      id: s.id,
+      title: s.title.substring(0, 24),
+      description: (s.description || s.reply || '').substring(0, 72).replace(/\n/g, ' ')
+    }));
+
+    const sections = [
+      {
+        title: 'Nyati Directory & Services',
+        rows: rows.slice(0, 10)
+      }
+    ];
+
+    await WhatsAppService.sendInteractiveList(
+      phone,
+      `Please select what you are looking for from our options below:`,
+      'Explore Options',
+      sections,
+      '🏗️ Nyati Main Directory',
+      'Select any option to continue'
+    );
+
+    return { handled: true, flow: 'full_menu' };
+  }
+
+  /**
+   * Handle Click Callbacks
+   */
+  static async handleActionClick(phone, actionId, customerName, session) {
+    const flowConfig = this.getFlowConfig();
+
+    // Check if selecting a specific project (e.g. proj_proj-1)
+    if (actionId.startsWith('proj_')) {
+      const projId = actionId.replace('proj_', '');
+      session.activeProjectId = projId;
+      return await this.sendProjectDetails(phone, projId);
+    }
+
+    if (actionId === 'btn_menu_more' || actionId === 'btn_menu' || actionId === 'menu') {
+      return await this.sendFullListMenu(phone);
+    }
+
+    if (actionId === 'btn_welcome' || actionId === 'welcome' || actionId === 'btn_restart') {
+      return await this.sendWelcomeMenu(phone, customerName);
+    }
+
+    if (actionId === 'btn_projects' || actionId === 'sec_projects' || actionId === 'menu_projects') {
+      return await this.sendProjectsList(phone);
+    }
+
+    if (actionId === 'btn_status' || actionId === 'sec_status' || actionId === 'menu_status') {
+      return await this.sendProjectStatusOverview(phone);
+    }
+
+    if (actionId === 'btn_query' || actionId === 'sec_query' || actionId === 'menu_query') {
+      return await this.startRaiseQueryFlow(phone);
+    }
+
+    if (actionId === 'btn_book_visit' || actionId === 'sec_visit') {
+      return await this.startSiteVisitBooking(phone);
+    }
+
+    // Dynamic Section Check by ID (e.g. sec_projects, sec_pricing, sec_loans, sec_custom_...)
+    const matchedSec = (flowConfig.sections || []).find(s => s.id === actionId);
+    if (matchedSec) {
+      if (matchedSec.replyType === 'projects_list') return await this.sendProjectsList(phone);
+      if (matchedSec.replyType === 'status_overview') return await this.sendProjectStatusOverview(phone);
+      if (matchedSec.replyType === 'site_visit') return await this.startSiteVisitBooking(phone);
+      if (matchedSec.replyType === 'raise_query') return await this.startRaiseQueryFlow(phone);
+
+      // Custom message reply with optional photo and configured buttons
+      const replyButtons = Array.isArray(matchedSec.buttons) && matchedSec.buttons.length > 0
+        ? matchedSec.buttons.slice(0, 3)
+        : [
+            { id: 'sec_projects', title: '🏢 Our Projects' },
+            { id: 'btn_menu_more', title: '📋 Main Menu' }
+          ];
+
+      await WhatsAppService.sendInteractiveButtons(
+        phone,
+        matchedSec.reply,
+        replyButtons,
+        matchedSec.title || 'Nyati Assistant',
+        'Nyati Group',
+        {
+          userName: customerName,
+          sender: 'bot',
+          mediaUrl: matchedSec.mediaUrl || null
+        }
+      );
+      return { handled: true, flow: 'custom_section', sectionId: matchedSec.id };
+    }
+
+    return await this.sendWelcomeMenu(phone, customerName);
+  }
+
+  /**
+   * 2. Send Projects List
+   */
+  static async sendProjectsList(phone) {
+    const projects = db.getAllProjects();
+
+    const sections = [
+      {
+        title: 'Active Projects',
+        rows: projects.map(p => ({
+          id: `proj_${p.id}`,
+          title: p.name.substring(0, 24),
+          description: `${p.category} | ${p.progress}% Done | ${p.location}`.substring(0, 72)
+        }))
+      }
+    ];
+
+    await WhatsAppService.sendInteractiveList(
+      phone,
+      `Here are our premier ongoing projects. Select any project to view live milestones, RERA number, and brochure:`,
+      'View Projects',
+      sections,
+      '🏢 Landmark Developments',
+      'Click to view project specs'
+    );
+
+    return { handled: true, flow: 'projects_list' };
+  }
+
+  /**
+   * Project Details View
+   */
+  static async sendProjectDetails(phone, projectId) {
+    const p = db.getProjectByIdOrCode(projectId);
+    if (!p) {
+      return await WhatsAppService.sendTextMessage(phone, `Sorry, project details could not be found.`);
+    }
+
+    const milestoneSummary = p.milestones && p.milestones.length > 0
+      ? p.milestones.map(m => `• ${m.title}: *${m.status}* (${m.date})`).join('\n')
+      : 'Structural execution in progress.';
+
+    const detailsMsg = `🏗️ *${p.name}* (${p.code})
+📁 *Category:* ${p.category}
+📍 *Location:* ${p.location}
+📊 *Current Progress:* *${p.progress}%* Completed
+🏗️ *Construction Status:* ${p.status}
+📅 *Handover Date:* ${p.handover_date}
+📜 *RERA Reg:* ${p.rera_number}
+💰 *Est. Value / Budget:* ${p.budget}
+
+📋 *Key Milestones:*
+${milestoneSummary}
+
+📝 *Description:*
+${p.description}`;
+
+    const buttons = [
+      { id: 'btn_book_visit', title: '📅 Book Site Visit' },
+      { id: 'sec_status', title: '📊 Check Status' },
+      { id: 'btn_menu', title: '🔙 Main Menu' }
+    ];
+
+    const projectPhoto = p.image_url || 'https://images.unsplash.com/photo-1545324418-cc1a3fa10c00?auto=format&fit=crop&w=1000&q=80';
+
+    await WhatsAppService.sendInteractiveButtons(
+      phone,
+      detailsMsg,
+      buttons,
+      `🏢 ${p.name}`,
+      'Nyati Group',
+      {
+        userName: 'Customer',
+        sender: 'bot',
+        mediaUrl: projectPhoto
+      }
+    );
+
+    return { handled: true, flow: 'project_details', projectId };
+  }
+
+  /**
+   * 3. Send Project Status Overview
+   */
+  static async sendProjectStatusOverview(phone) {
+    const projects = db.getAllProjects();
+
+    let text = `📊 *Live Construction Status Update*\n\nReal-time monitoring from site engineers:\n\n`;
+
+    for (const p of projects) {
+      const progressBar = this.generateProgressBar(p.progress);
+      text += `🏢 *${p.name}*\n${progressBar} *${p.progress}%*\n📍 ${p.location}\n⚙️ Status: ${p.status}\n📅 Handover: *${p.handover_date}*\n\n`;
+    }
+
+    text += `_For detailed structural milestone reports, select any project from Our Projects menu._`;
+
+    const buttons = [
+      { id: 'sec_projects', title: '🏢 View Projects' },
+      { id: 'sec_query', title: '📝 Raise Query' },
+      { id: 'btn_menu', title: '🔙 Main Menu' }
+    ];
+
+    await WhatsAppService.sendInteractiveButtons(phone, text, buttons, '📊 Construction Progress');
+    return { handled: true, flow: 'status_overview' };
+  }
+
+  /**
+   * 4. Raise a Query / Ticket Workflow
+   */
+  static async startRaiseQueryFlow(phone) {
+    const session = userSessions.get(phone) || { state: 'IDLE', temp: {} };
+    session.state = 'AWAITING_TICKET_DETAILS';
+    session.temp = { startedAt: Date.now() };
+    userSessions.set(phone, session);
+
+    const promptText = `📝 *Raise a Query / Customer Grievance*\n\nPlease type your question, issue, or complaint below in one message.\n\n_Example: "Nyati Elysia Tower B 14th floor plaster work inspection request"_ or _"TDS acknowledgment receipt chahiye"_.\n\nOur system will instantly generate a verified Ticket ID for you.`;
+
+    await WhatsAppService.sendTextMessage(phone, promptText);
+    return { handled: true, flow: 'start_query' };
+  }
+
+  static async processTicketSubmission(phone, userMessage, customerName, session) {
+    // Reset state
+    session.state = 'IDLE';
+
+    // Create ticket in database
+    const ticket = db.createTicket({
+      phone,
+      customer_name: customerName,
+      subject: userMessage.substring(0, 60),
+      description: userMessage,
+      category: 'Customer Grievance / Query',
+      priority: 'Medium'
+    });
+
+    // Notify connected Admin Dashboard in real-time
+    broadcastEvent('new_ticket', {
+      ticketNumber: ticket.ticket_number,
+      phone,
+      customerName,
+      subject: userMessage
+    });
+
+    const reply = `✅ *Ticket Registered Successfully!*\n\n` +
+      `🎫 *Ticket ID:* *#${ticket.ticket_number}*\n` +
+      `👤 *Customer:* ${customerName}\n` +
+      `📝 *Summary:* "${userMessage.substring(0, 100)}"\n` +
+      `⏱️ *Expected Resolution SLA:* Within 24-48 business hours.\n\n` +
+      `Our project support and engineering team has been notified. You can track this ticket anytime by replying with *#${ticket.ticket_number}*.\n\nType *Menu* to return to main options.`;
+
+    await WhatsAppService.sendTextMessage(phone, reply);
+    return { handled: true, flow: 'ticket_created', ticketNumber: ticket.ticket_number };
+  }
+
+  static async startSiteVisitBooking(phone) {
+    const text = `📅 *Schedule a Project Site Visit*\n\nPlease reply with your preferred project name and suitable date & time.\n\n_Example: "Nyati Elysia, Saturday 11 AM, 2 persons"_\n\nOur sales relationship team will confirm your gate pass and complimentary chauffeur service!`;
+    await WhatsAppService.sendTextMessage(phone, text);
+    return { handled: true, flow: 'site_visit' };
+  }
+
+  /**
+   * Helper to render visual progress bar
+   */
+  static generateProgressBar(percent) {
+    const totalBars = 10;
+    const filled = Math.min(10, Math.max(0, Math.round(percent / 10)));
+    const empty = totalBars - filled;
+    return '🟩'.repeat(filled) + '⬜'.repeat(empty);
+  }
+}
+
+module.exports = BotFlowService;

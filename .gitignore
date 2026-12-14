@@ -1,0 +1,13 @@
+# Dependencies
+node_modules/
+
+# Environment variables & secrets (keep .env.example)
+.env
+.env.local
+.env.*.local
+
+# Local runtime uploads, SQLite/DB dumps & logs
+data/
+public/uploads/
+*.log
+.DS_Store
