@@ -44,8 +44,16 @@ wss.on('connection', (ws) => {
   });
 });
 
-// Middleware
-app.use(cors({ origin: '*' }));
+// Middleware - Allow all origins (including preflight & credentials)
+const corsOptions = {
+  origin: (origin, callback) => callback(null, true),
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin'],
+  optionsSuccessStatus: 204
+};
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use('/public', express.static(require('path').join(__dirname, 'public')));
