@@ -31,8 +31,14 @@ class BotFlowService {
             };
           });
 
+          const parsedMainMenu = parsed.mainMenu && typeof parsed.mainMenu === 'object' ? parsed.mainMenu : {};
           return {
             welcome: { ...defaultBotFlow.welcome, ...(parsed.welcome || {}) },
+            mainMenu: {
+              ...defaultBotFlow.mainMenu,
+              ...parsedMainMenu,
+              items: Array.isArray(parsedMainMenu.items) ? parsedMainMenu.items : defaultBotFlow.mainMenu.items
+            },
             sections: mergedSections
           };
         }
@@ -85,13 +91,13 @@ class BotFlowService {
     const actionId = interactiveId || '';
     const flowConfig = this.getFlowConfig();
 
-    // 5. Welcome / Greetings Triggers (e.g. "Hi", "Hello", "Hey", "Namaste", "Menu")
+    // 5. Welcome / Greetings Triggers (only when user types text, or clicks explicit welcome/restart buttons)
     const welcomeTriggers = (flowConfig.welcome?.triggers || defaultBotFlow.welcome.triggers)
       .map(t => String(t).trim().toLowerCase());
 
     if (
-      welcomeTriggers.includes(cleanInput) ||
-      actionId === 'btn_menu' ||
+      (!actionId && welcomeTriggers.includes(cleanInput)) ||
+      actionId === 'btn_welcome' ||
       actionId === 'btn_restart'
     ) {
       session.state = 'IDLE';
@@ -99,13 +105,17 @@ class BotFlowService {
       return await this.sendWelcomeMenu(phone, user.name);
     }
 
-    // 6. Guided step (e.g., ticket submission)
-    if (session.state === 'AWAITING_TICKET_DETAILS') {
+    // 6. Guided steps (ticket submission or site visit booking when user sends a text reply)
+    if (!actionId && session.state === 'AWAITING_TICKET_DETAILS') {
       return await this.processTicketSubmission(phone, text, user.name, session);
+    }
+    if (!actionId && session.state === 'AWAITING_SITE_VISIT') {
+      return await this.processSiteVisitBooking(phone, text, user.name, session);
     }
 
     // 7. Interactive Button / List Click Actions
     if (actionId) {
+      session.state = 'IDLE';
       return await this.handleActionClick(phone, actionId, user.name, session);
     }
 
@@ -237,35 +247,40 @@ class BotFlowService {
   }
 
   /**
-   * Send Full Interactive List Menu (Lists all dynamic sections)
+   * Send Horizontal Scrollable Project Cards Carousel when Main Menu is clicked
    */
   static async sendFullListMenu(phone) {
     const flowConfig = this.getFlowConfig();
-    const sectionsList = flowConfig.sections || defaultBotFlow.sections;
+    const mainMenu = flowConfig.mainMenu || defaultBotFlow.mainMenu;
+    const configuredItems = Array.isArray(mainMenu.items) ? mainMenu.items : [];
 
-    const rows = sectionsList.map(s => ({
-      id: s.id,
-      title: s.title.substring(0, 24),
-      description: (s.description || s.reply || '').substring(0, 72).replace(/\n/g, ' ')
-    }));
+    let cards = [];
+    if (configuredItems.length > 0) {
+      cards = configuredItems.slice(0, 10).map((item, idx) => ({
+        id: item.id || `menu_item_${idx}`,
+        title: item.title || `Project ${idx + 1}`,
+        description: item.description || item.reply || '',
+        mediaUrl: item.mediaUrl || null,
+        buttonLabel: 'View Project'
+      }));
+    } else {
+      const projects = db.getAllProjects();
+      cards = projects.slice(0, 10).map(p => ({
+        id: `proj_${p.id}`,
+        title: p.name,
+        description: `${p.category} • ${p.location} • ${p.progress}% Complete`,
+        mediaUrl: p.image_url || null,
+        buttonLabel: 'View Project'
+      }));
+    }
 
-    const sections = [
-      {
-        title: 'Nyati Directory & Services',
-        rows: rows.slice(0, 10)
-      }
-    ];
-
-    await WhatsAppService.sendInteractiveList(
+    await WhatsAppService.sendCarouselCards(
       phone,
-      `Please select what you are looking for from our options below:`,
-      'Explore Options',
-      sections,
-      '🏗️ Nyati Main Directory',
-      'Select any option to continue'
+      mainMenu.body || 'Explore our projects below (scroll horizontally) and click View Project for details:',
+      cards
     );
 
-    return { handled: true, flow: 'full_menu' };
+    return { handled: true, flow: 'full_menu_carousel', count: cards.length };
   }
 
   /**
@@ -287,6 +302,30 @@ class BotFlowService {
 
     if (actionId === 'btn_welcome' || actionId === 'welcome' || actionId === 'btn_restart') {
       return await this.sendWelcomeMenu(phone, customerName);
+    }
+
+    // Check configured Main Menu project cards (when user clicks "View Project" on a card)
+    const matchedMenuItem = (flowConfig.mainMenu?.items || []).find(item => item.id === actionId);
+    if (matchedMenuItem) {
+      const fullDetails = (matchedMenuItem.reply || '').trim() || (matchedMenuItem.description || '').trim() || `Details for *${matchedMenuItem.title}*`;
+
+      await WhatsAppService.sendInteractiveButtons(
+        phone,
+        fullDetails,
+        [
+          { id: 'sec_visit', title: '🚗 Book Site Visit' },
+          { id: 'btn_menu_more', title: '📋 Main Menu' },
+          { id: 'sec_query', title: '📝 Ask Question' }
+        ],
+        matchedMenuItem.title || 'Project Details',
+        'Nyati Group',
+        {
+          userName: customerName,
+          sender: 'bot',
+          mediaUrl: matchedMenuItem.mediaUrl || null
+        }
+      );
+      return { handled: true, flow: 'main_menu_item', itemId: matchedMenuItem.id };
     }
 
     if (actionId === 'btn_projects' || actionId === 'sec_projects' || actionId === 'menu_projects') {
@@ -344,11 +383,25 @@ class BotFlowService {
    */
   static async sendProjectsList(phone) {
     const projects = db.getAllProjects();
+    if (!Array.isArray(projects) || projects.length === 0) {
+      await WhatsAppService.sendInteractiveButtons(
+        phone,
+        'Currently no active projects are listed. Please reach out to our sales team or open the Main Menu.',
+        [
+          { id: 'sec_visit', title: '🚗 Book Site Visit' },
+          { id: 'sec_query', title: '📝 Raise Query' },
+          { id: 'btn_menu_more', title: '📋 Main Menu' }
+        ],
+        '🏢 Our Projects',
+        'Nyati Group'
+      );
+      return { handled: true, flow: 'projects_list_empty' };
+    }
 
     const sections = [
       {
         title: 'Active Projects',
-        rows: projects.map(p => ({
+        rows: projects.slice(0, 10).map(p => ({
           id: `proj_${p.id}`,
           title: p.name.substring(0, 24),
           description: `${p.category} | ${p.progress}% Done | ${p.location}`.substring(0, 72)
@@ -381,7 +434,7 @@ class BotFlowService {
       ? p.milestones.map(m => `• ${m.title}: *${m.status}* (${m.date})`).join('\n')
       : 'Structural execution in progress.';
 
-    const detailsMsg = `🏗️ *${p.name}* (${p.code})
+    let detailsMsg = `🏗️ *${p.name}* (${p.code})
 📁 *Category:* ${p.category}
 📍 *Location:* ${p.location}
 📊 *Current Progress:* *${p.progress}%* Completed
@@ -394,12 +447,16 @@ class BotFlowService {
 ${milestoneSummary}
 
 📝 *Description:*
-${p.description}`;
+${p.description || ''}`;
+
+    if (detailsMsg.length > 1020) {
+      detailsMsg = `${detailsMsg.slice(0, 1017)}...`;
+    }
 
     const buttons = [
       { id: 'btn_book_visit', title: '📅 Book Site Visit' },
       { id: 'sec_status', title: '📊 Check Status' },
-      { id: 'btn_menu', title: '🔙 Main Menu' }
+      { id: 'btn_menu_more', title: '📋 Main Menu' }
     ];
 
     const projectPhoto = p.image_url || 'https://images.unsplash.com/photo-1545324418-cc1a3fa10c00?auto=format&fit=crop&w=1000&q=80';
@@ -435,10 +492,14 @@ ${p.description}`;
 
     text += `_For detailed structural milestone reports, select any project from Our Projects menu._`;
 
+    if (text.length > 1020) {
+      text = `${text.slice(0, 1017)}...`;
+    }
+
     const buttons = [
       { id: 'sec_projects', title: '🏢 View Projects' },
       { id: 'sec_query', title: '📝 Raise Query' },
-      { id: 'btn_menu', title: '🔙 Main Menu' }
+      { id: 'btn_menu_more', title: '📋 Main Menu' }
     ];
 
     await WhatsAppService.sendInteractiveButtons(phone, text, buttons, '📊 Construction Progress');
@@ -489,14 +550,68 @@ ${p.description}`;
       `⏱️ *Expected Resolution SLA:* Within 24-48 business hours.\n\n` +
       `Our project support and engineering team has been notified. You can track this ticket anytime by replying with *#${ticket.ticket_number}*.\n\nType *Menu* to return to main options.`;
 
-    await WhatsAppService.sendTextMessage(phone, reply);
+    await WhatsAppService.sendInteractiveButtons(
+      phone,
+      reply,
+      [
+        { id: 'sec_projects', title: '🏢 View Projects' },
+        { id: 'btn_menu_more', title: '📋 Main Menu' },
+        { id: 'btn_welcome', title: '👋 Home' }
+      ],
+      '✅ Ticket Created',
+      'Nyati Support SLA'
+    );
     return { handled: true, flow: 'ticket_created', ticketNumber: ticket.ticket_number };
   }
 
   static async startSiteVisitBooking(phone) {
+    const session = userSessions.get(phone) || { state: 'IDLE', temp: {} };
+    session.state = 'AWAITING_SITE_VISIT';
+    session.temp = { startedAt: Date.now() };
+    userSessions.set(phone, session);
+
     const text = `📅 *Schedule a Project Site Visit*\n\nPlease reply with your preferred project name and suitable date & time.\n\n_Example: "Nyati Elysia, Saturday 11 AM, 2 persons"_\n\nOur sales relationship team will confirm your gate pass and complimentary chauffeur service!`;
     await WhatsAppService.sendTextMessage(phone, text);
     return { handled: true, flow: 'site_visit' };
+  }
+
+  static async processSiteVisitBooking(phone, userMessage, customerName, session) {
+    session.state = 'IDLE';
+
+    const ticket = db.createTicket({
+      phone,
+      customer_name: customerName,
+      subject: `Site Visit: ${userMessage.substring(0, 48)}`,
+      description: userMessage,
+      category: 'Site Visit Booking',
+      priority: 'High'
+    });
+
+    broadcastEvent('new_ticket', {
+      ticketNumber: ticket.ticket_number,
+      phone,
+      customerName,
+      subject: `Site Visit: ${userMessage}`
+    });
+
+    const reply = `✅ *Site Visit Request Confirmed!*\n\n` +
+      `🎫 *Booking Ref ID:* *#${ticket.ticket_number}*\n` +
+      `👤 *Visitor:* ${customerName}\n` +
+      `📍 *Details:* "${userMessage.substring(0, 120)}"\n\n` +
+      `Our sales relationship manager will contact you shortly to confirm your VIP gate pass & complimentary chauffeur pickup!`;
+
+    await WhatsAppService.sendInteractiveButtons(
+      phone,
+      reply,
+      [
+        { id: 'sec_projects', title: '🏢 View Projects' },
+        { id: 'btn_menu_more', title: '📋 Main Menu' },
+        { id: 'btn_welcome', title: '👋 Home' }
+      ],
+      '🚗 Site Visit Booked',
+      'Nyati Sales Concierge'
+    );
+    return { handled: true, flow: 'site_visit_booked', ticketNumber: ticket.ticket_number };
   }
 
   /**

@@ -3,7 +3,7 @@ const http = require('http');
 const cors = require('cors');
 const { WebSocketServer } = require('ws');
 const config = require('./src/config/config');
-const { registerWebSocketClient } = require('./src/services/whatsappService');
+const { WhatsAppService, registerWebSocketClient } = require('./src/services/whatsappService');
 
 // Route imports
 const webhookRoutes = require('./src/routes/webhookRoutes');
@@ -77,11 +77,12 @@ app.use('/api/auth', authRoutes);
 
 // Health check endpoint
 app.get('/api/health', (req, res) => {
+  const waCreds = WhatsAppService.getWhatsAppCredentials();
   res.json({
     status: 'healthy',
     timestamp: new Date().toISOString(),
     service: 'Nyati AI WhatsApp Business Bot Backend',
-    whatsappConfigured: !!(config.whatsapp.phoneNumberId && config.whatsapp.accessToken),
+    whatsappConfigured: !!(waCreds.phoneNumberId && waCreds.accessToken),
     aiConfigured: !!(config.ai.geminiApiKey || config.ai.openaiApiKey)
   });
 });

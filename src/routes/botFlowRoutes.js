@@ -1,7 +1,101 @@
 const express = require('express');
 const router = express.Router();
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
 const db = require('../database/db');
 const defaultBotFlow = require('../config/defaultBotFlow');
+
+// Ensure upload directory exists for Bot Flow photos
+const botFlowUploadDir = path.resolve(__dirname, '../../public/uploads/bot-flow');
+if (!fs.existsSync(botFlowUploadDir)) {
+  fs.mkdirSync(botFlowUploadDir, { recursive: true });
+}
+
+const photoStorage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    cb(null, botFlowUploadDir);
+  },
+  filename: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase() || '.jpg';
+    const cleanBase = path.basename(file.originalname, path.extname(file.originalname)).replace(/[^a-zA-Z0-9_-]/g, '_');
+    cb(null, `bot_${Date.now()}_${cleanBase}${ext}`);
+  }
+});
+
+const photoFilter = (req, file, cb) => {
+  const allowedExts = ['.jpg', '.jpeg', '.png', '.webp', '.gif'];
+  const ext = path.extname(file.originalname).toLowerCase();
+  if (allowedExts.includes(ext) || (file.mimetype && file.mimetype.startsWith('image/'))) {
+    cb(null, true);
+  } else {
+    cb(new Error('Only image files (.jpg, .jpeg, .png, .webp, .gif) are supported.'));
+  }
+};
+
+const uploadPhoto = multer({
+  storage: photoStorage,
+  fileFilter: photoFilter,
+  limits: { fileSize: 10 * 1024 * 1024 }
+});
+
+function buildMergedFlowConfig(parsed) {
+  const defaultSectionsMap = new Map((defaultBotFlow.sections || []).map(s => [s.id, s]));
+  const mergedSections = (Array.isArray(parsed.sections) ? parsed.sections : defaultBotFlow.sections).map(s => {
+    const defSec = defaultSectionsMap.get(s.id);
+    const defaultBtns = defSec?.buttons || [
+      { id: 'sec_projects', title: '🏢 Our Projects' },
+      { id: 'btn_menu_more', title: '📋 Main Menu' }
+    ];
+    return {
+      ...s,
+      buttons: Array.isArray(s.buttons) && s.buttons.length > 0 ? s.buttons : defaultBtns
+    };
+  });
+
+  const parsedMainMenu = parsed.mainMenu && typeof parsed.mainMenu === 'object' ? parsed.mainMenu : {};
+  return {
+    welcome: { ...defaultBotFlow.welcome, ...(parsed.welcome || {}) },
+    mainMenu: {
+      ...defaultBotFlow.mainMenu,
+      ...parsedMainMenu,
+      items: Array.isArray(parsedMainMenu.items) ? parsedMainMenu.items : defaultBotFlow.mainMenu.items
+    },
+    sections: mergedSections
+  };
+}
+
+// POST upload a photo directly for Bot Flow messages
+router.post('/upload-photo', (req, res) => {
+  uploadPhoto.single('photo')(req, res, (err) => {
+    if (err) {
+      return res.status(400).json({ success: false, error: err.message || 'Photo upload failed' });
+    }
+    if (!req.file) {
+      return res.status(400).json({ success: false, error: 'Please choose an image file to upload' });
+    }
+    const mediaUrl = `/api/bot-flow/media/${req.file.filename}`;
+    res.json({
+      success: true,
+      url: mediaUrl,
+      filename: req.file.filename,
+      originalName: req.file.originalname
+    });
+  });
+});
+
+// GET serve uploaded Bot Flow photo
+router.get('/media/:filename', (req, res) => {
+  const safeName = path.basename(req.params.filename || '');
+  if (!safeName) {
+    return res.status(400).json({ success: false, error: 'Invalid filename' });
+  }
+  const filePath = path.join(botFlowUploadDir, safeName);
+  if (!fs.existsSync(filePath)) {
+    return res.status(404).json({ success: false, error: 'Photo not found' });
+  }
+  res.sendFile(filePath);
+});
 
 // GET current bot flow configuration
 router.get('/', (req, res) => {
@@ -12,23 +106,7 @@ router.get('/', (req, res) => {
       try {
         const parsed = JSON.parse(rawSetting);
         if (parsed && typeof parsed === 'object') {
-          const defaultSectionsMap = new Map((defaultBotFlow.sections || []).map(s => [s.id, s]));
-          const mergedSections = (Array.isArray(parsed.sections) ? parsed.sections : defaultBotFlow.sections).map(s => {
-            const defSec = defaultSectionsMap.get(s.id);
-            const defaultBtns = defSec?.buttons || [
-              { id: 'sec_projects', title: '🏢 Our Projects' },
-              { id: 'btn_menu_more', title: '📋 Main Menu' }
-            ];
-            return {
-              ...s,
-              buttons: Array.isArray(s.buttons) && s.buttons.length > 0 ? s.buttons : defaultBtns
-            };
-          });
-
-          flowConfig = {
-            welcome: { ...defaultBotFlow.welcome, ...(parsed.welcome || {}) },
-            sections: mergedSections
-          };
+          flowConfig = buildMergedFlowConfig(parsed);
         }
       } catch (e) {
         console.error('[BotFlow Route] Failed to parse custom bot flow config:', e);
@@ -54,6 +132,11 @@ router.post('/', (req, res) => {
 
     const mergedConfig = {
       welcome: { ...defaultBotFlow.welcome, ...(newConfig.welcome || {}) },
+      mainMenu: {
+        ...defaultBotFlow.mainMenu,
+        ...(newConfig.mainMenu || {}),
+        items: Array.isArray(newConfig.mainMenu?.items) ? newConfig.mainMenu.items : defaultBotFlow.mainMenu.items
+      },
       sections: Array.isArray(newConfig.sections) ? newConfig.sections : defaultBotFlow.sections
     };
 

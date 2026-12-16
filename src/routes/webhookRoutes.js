@@ -13,7 +13,7 @@ router.get('/', (req, res) => {
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
 
-  const expectedToken = config.whatsapp.verifyToken || db.getSetting('whatsapp_verify_token', 'nyati_whatsapp_webhook_secret_2026');
+  const expectedToken = db.getSetting('whatsapp_verify_token') || config.whatsapp.verifyToken;
 
   if (mode && token) {
     if (mode === 'subscribe' && token === expectedToken) {

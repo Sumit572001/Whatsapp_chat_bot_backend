@@ -10,6 +10,7 @@ const config = {
     accessToken: process.env.WHATSAPP_ACCESS_TOKEN || '',
     businessAccountId: process.env.WHATSAPP_BUSINESS_ACCOUNT_ID || '',
     verifyToken: process.env.WHATSAPP_VERIFY_TOKEN || 'nyati_whatsapp_webhook_secret_2026',
+    publicBaseUrl: process.env.PUBLIC_BASE_URL || '',
     graphApiUrl: 'https://graph.facebook.com/v21.0'
   },
   ai: {

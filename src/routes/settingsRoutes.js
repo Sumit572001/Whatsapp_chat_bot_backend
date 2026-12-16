@@ -11,7 +11,8 @@ router.get('/', (req, res) => {
         phoneNumberId: saved.whatsapp_phone_number_id || config.whatsapp.phoneNumberId,
         hasAccessToken: !!(saved.whatsapp_access_token || config.whatsapp.accessToken),
         businessAccountId: saved.whatsapp_business_account_id || config.whatsapp.businessAccountId,
-        verifyToken: saved.whatsapp_verify_token || config.whatsapp.verifyToken
+        verifyToken: saved.whatsapp_verify_token || config.whatsapp.verifyToken,
+        publicBaseUrl: saved.whatsapp_public_base_url || config.whatsapp.publicBaseUrl || ''
       },
       ai: {
         provider: saved.ai_provider || config.ai.provider || 'gemini',
@@ -51,6 +52,11 @@ router.post('/', (req, res) => {
       if (whatsapp.verifyToken !== undefined) {
         db.setSetting('whatsapp_verify_token', whatsapp.verifyToken);
         config.whatsapp.verifyToken = whatsapp.verifyToken;
+      }
+      if (whatsapp.publicBaseUrl !== undefined) {
+        const cleanUrl = String(whatsapp.publicBaseUrl || '').trim().replace(/\/+$/, '');
+        db.setSetting('whatsapp_public_base_url', cleanUrl);
+        config.whatsapp.publicBaseUrl = cleanUrl;
       }
     }
 
