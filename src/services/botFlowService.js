@@ -41,14 +41,23 @@ class BotFlowService {
   }
 
   /**
+   * Normalize button replies array (supports both btn.replies[] and legacy single btn.child)
+   */
+  static getButtonReplies(btn) {
+    if (!btn) return [];
+    if (Array.isArray(btn.replies)) return btn.replies.filter(Boolean);
+    return btn.child ? [btn.child] : [];
+  }
+
+  /**
    * Recursively locate a button node inside flowTree by its ID
    */
   static findTreeButtonById(node, targetId) {
     if (!node || !Array.isArray(node.buttons)) return null;
     for (const btn of node.buttons) {
       if (btn.id === targetId) return btn;
-      if (btn.child) {
-        const nested = this.findTreeButtonById(btn.child, targetId);
+      for (const childNode of this.getButtonReplies(btn)) {
+        const nested = this.findTreeButtonById(childNode, targetId);
         if (nested) return nested;
       }
     }
@@ -326,12 +335,16 @@ class BotFlowService {
   static async handleActionClick(phone, actionId, customerName, session) {
     const flowConfig = this.getFlowConfig();
 
-    // Check Flow Tree button click first (supports unlimited nested levels)
+    // Check Flow Tree button click first (supports multiple replies & unlimited nested levels)
     if (flowConfig.flowTree?.rootNode) {
       const matchedTreeBtn = this.findTreeButtonById(flowConfig.flowTree.rootNode, actionId);
       if (matchedTreeBtn) {
-        if (matchedTreeBtn.child) {
-          return await this.sendTreeNode(phone, matchedTreeBtn.child, customerName);
+        const replies = this.getButtonReplies(matchedTreeBtn);
+        if (replies.length > 0) {
+          for (const replyNode of replies) {
+            await this.sendTreeNode(phone, replyNode, customerName);
+          }
+          return { handled: true, flow: 'tree_node', buttonId: matchedTreeBtn.id, count: replies.length };
         }
         await WhatsAppService.sendTextMessage(
           phone,
