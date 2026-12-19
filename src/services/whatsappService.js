@@ -328,18 +328,19 @@ class WhatsAppService {
   static async sendInteractiveButtons(to, bodyText, buttons, headerText = null, footerText = null, metadata = {}) {
     const cleanTo = String(to).replace(/[^0-9]/g, '');
 
-    // Deduplicate button IDs & titles and enforce Meta's 3-button / 20-char rule
+    // Deduplicate button IDs & titles for history/Simulator (allow unlimited buttons in Simulator)
     const seenIds = new Set();
     const seenTitles = new Set();
     const normalizedButtons = [];
-    for (let i = 0; i < (buttons || []).length && normalizedButtons.length < 3; i++) {
+    for (let i = 0; i < (buttons || []).length; i++) {
       const b = buttons[i] || {};
       const id = String(b.id || `btn_${i}`).substring(0, 256);
-      const title = String(b.title || `Option ${i + 1}`).trim().substring(0, 20);
-      if (!title || seenIds.has(id) || seenTitles.has(title.toLowerCase())) continue;
+      const fullTitle = String(b.title || `Option ${i + 1}`).trim();
+      const title = fullTitle.substring(0, 20);
+      if (!fullTitle || seenIds.has(id) || seenTitles.has(fullTitle.toLowerCase())) continue;
       seenIds.add(id);
-      seenTitles.add(title.toLowerCase());
-      normalizedButtons.push({ id, title });
+      seenTitles.add(fullTitle.toLowerCase());
+      normalizedButtons.push({ id, title: fullTitle, metaTitle: title });
     }
 
     // Formatted text description for history
@@ -353,7 +354,7 @@ class WhatsAppService {
       sender: metadata.sender || 'bot',
       msgType: 'interactive_button',
       rawPayload: { 
-        buttons: normalizedButtons, 
+        buttons: normalizedButtons.map(b => ({ id: b.id, title: b.title })), 
         headerText, 
         footerText, 
         mediaUrl: metadata.mediaUrl || null 
@@ -369,7 +370,7 @@ class WhatsAppService {
         bodyText,
         footerText,
         mediaUrl: metadata.mediaUrl || null,
-        buttons: normalizedButtons
+        buttons: normalizedButtons.map(b => ({ id: b.id, title: b.title }))
       }
     });
 
@@ -382,35 +383,70 @@ class WhatsAppService {
           : (headerText ? { header: { type: 'text', text: String(headerText).substring(0, 60) } } : {});
 
         const safeBodyText = String(bodyText || '').substring(0, 1024);
-        const payload = normalizedButtons.length > 0
-          ? {
-              messaging_product: 'whatsapp',
-              recipient_type: 'individual',
-              to: cleanTo,
-              type: 'interactive',
-              interactive: {
-                type: 'button',
-                ...headerBlock,
-                body: { text: safeBodyText },
-                ...(footerText ? { footer: { text: String(footerText).substring(0, 60) } } : {}),
-                action: {
-                  buttons: normalizedButtons.map((btn) => ({
-                    type: 'reply',
-                    reply: {
-                      id: btn.id,
-                      title: btn.title
-                    }
-                  }))
-                }
+        let payload;
+        if (normalizedButtons.length > 0 && normalizedButtons.length <= 3) {
+          payload = {
+            messaging_product: 'whatsapp',
+            recipient_type: 'individual',
+            to: cleanTo,
+            type: 'interactive',
+            interactive: {
+              type: 'button',
+              ...headerBlock,
+              body: { text: safeBodyText },
+              ...(footerText ? { footer: { text: String(footerText).substring(0, 60) } } : {}),
+              action: {
+                buttons: normalizedButtons.map((btn) => ({
+                  type: 'reply',
+                  reply: {
+                    id: btn.id,
+                    title: btn.metaTitle
+                  }
+                }))
               }
             }
-          : {
+          };
+        } else if (normalizedButtons.length > 3) {
+          if (metaImage) {
+            await this.sendToMetaGraphApi({
               messaging_product: 'whatsapp',
               recipient_type: 'individual',
               to: cleanTo,
-              type: 'text',
-              text: { preview_url: false, body: combinedHistoryText.substring(0, 4096) }
-            };
+              type: 'image',
+              image: { ...metaImage }
+            }, creds);
+          }
+          payload = {
+            messaging_product: 'whatsapp',
+            recipient_type: 'individual',
+            to: cleanTo,
+            type: 'interactive',
+            interactive: {
+              type: 'list',
+              body: { text: safeBodyText },
+              action: {
+                button: 'Select Option',
+                sections: [
+                  {
+                    title: 'Available Options',
+                    rows: normalizedButtons.slice(0, 10).map(btn => ({
+                      id: btn.id,
+                      title: btn.title.substring(0, 24)
+                    }))
+                  }
+                ]
+              }
+            }
+          };
+        } else {
+          payload = {
+            messaging_product: 'whatsapp',
+            recipient_type: 'individual',
+            to: cleanTo,
+            type: 'text',
+            text: { preview_url: false, body: combinedHistoryText.substring(0, 4096) }
+          };
+        }
 
         const metaData = await this.sendToMetaGraphApi(payload, creds);
         return { success: true, metaResponse: metaData, savedMsg };

@@ -40,28 +40,18 @@ const uploadPhoto = multer({
 });
 
 function buildMergedFlowConfig(parsed) {
-  const defaultSectionsMap = new Map((defaultBotFlow.sections || []).map(s => [s.id, s]));
-  const mergedSections = (Array.isArray(parsed.sections) ? parsed.sections : defaultBotFlow.sections).map(s => {
-    const defSec = defaultSectionsMap.get(s.id);
-    const defaultBtns = defSec?.buttons || [
-      { id: 'sec_projects', title: '🏢 Our Projects' },
-      { id: 'btn_menu_more', title: '📋 Main Menu' }
-    ];
-    return {
-      ...s,
-      buttons: Array.isArray(s.buttons) && s.buttons.length > 0 ? s.buttons : defaultBtns
-    };
-  });
+  const rawTree = parsed && typeof parsed.flowTree === 'object' && parsed.flowTree !== null
+    ? parsed.flowTree
+    : {};
+  const triggers = Array.isArray(rawTree.triggers) && rawTree.triggers.length > 0
+    ? rawTree.triggers
+    : defaultBotFlow.flowTree.triggers;
 
-  const parsedMainMenu = parsed.mainMenu && typeof parsed.mainMenu === 'object' ? parsed.mainMenu : {};
   return {
-    welcome: { ...defaultBotFlow.welcome, ...(parsed.welcome || {}) },
-    mainMenu: {
-      ...defaultBotFlow.mainMenu,
-      ...parsedMainMenu,
-      items: Array.isArray(parsedMainMenu.items) ? parsedMainMenu.items : defaultBotFlow.mainMenu.items
-    },
-    sections: mergedSections
+    flowTree: {
+      triggers,
+      rootNode: rawTree.rootNode && typeof rawTree.rootNode === 'object' ? rawTree.rootNode : null
+    }
   };
 }
 
@@ -130,22 +120,14 @@ router.post('/', (req, res) => {
       return res.status(400).json({ success: false, error: 'Invalid configuration data' });
     }
 
-    const mergedConfig = {
-      welcome: { ...defaultBotFlow.welcome, ...(newConfig.welcome || {}) },
-      mainMenu: {
-        ...defaultBotFlow.mainMenu,
-        ...(newConfig.mainMenu || {}),
-        items: Array.isArray(newConfig.mainMenu?.items) ? newConfig.mainMenu.items : defaultBotFlow.mainMenu.items
-      },
-      sections: Array.isArray(newConfig.sections) ? newConfig.sections : defaultBotFlow.sections
-    };
+    const mergedConfig = buildMergedFlowConfig(newConfig);
 
     db.setSetting('bot_flows_config', JSON.stringify(mergedConfig));
     console.log('[BotFlow Route] Successfully updated bot flows configuration in database.');
 
     res.json({
       success: true,
-      message: 'Bot flow and automated messages updated successfully!',
+      message: 'Bot flow saved successfully!',
       data: mergedConfig
     });
   } catch (err) {

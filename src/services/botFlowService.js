@@ -18,28 +18,19 @@ class BotFlowService {
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
-          const defaultSectionsMap = new Map((defaultBotFlow.sections || []).map(s => [s.id, s]));
-          const mergedSections = (Array.isArray(parsed.sections) ? parsed.sections : defaultBotFlow.sections).map(s => {
-            const defSec = defaultSectionsMap.get(s.id);
-            const defaultBtns = defSec?.buttons || [
-              { id: 'sec_projects', title: '🏢 Our Projects' },
-              { id: 'btn_menu_more', title: '📋 Main Menu' }
-            ];
-            return {
-              ...s,
-              buttons: Array.isArray(s.buttons) && s.buttons.length > 0 ? s.buttons : defaultBtns
-            };
-          });
+          const rawTree = parsed.flowTree && typeof parsed.flowTree === 'object' ? parsed.flowTree : {};
+          const triggers = Array.isArray(rawTree.triggers) && rawTree.triggers.length > 0
+            ? rawTree.triggers
+            : defaultBotFlow.flowTree.triggers;
 
-          const parsedMainMenu = parsed.mainMenu && typeof parsed.mainMenu === 'object' ? parsed.mainMenu : {};
           return {
-            welcome: { ...defaultBotFlow.welcome, ...(parsed.welcome || {}) },
-            mainMenu: {
-              ...defaultBotFlow.mainMenu,
-              ...parsedMainMenu,
-              items: Array.isArray(parsedMainMenu.items) ? parsedMainMenu.items : defaultBotFlow.mainMenu.items
+            flowTree: {
+              triggers,
+              rootNode: rawTree.rootNode && typeof rawTree.rootNode === 'object' ? rawTree.rootNode : null
             },
-            sections: mergedSections
+            welcome: parsed.welcome,
+            mainMenu: parsed.mainMenu,
+            sections: Array.isArray(parsed.sections) ? parsed.sections : []
           };
         }
       }
@@ -47,6 +38,67 @@ class BotFlowService {
       console.error('[BotFlow] Error parsing bot flow config:', e);
     }
     return defaultBotFlow;
+  }
+
+  /**
+   * Recursively locate a button node inside flowTree by its ID
+   */
+  static findTreeButtonById(node, targetId) {
+    if (!node || !Array.isArray(node.buttons)) return null;
+    for (const btn of node.buttons) {
+      if (btn.id === targetId) return btn;
+      if (btn.child) {
+        const nested = this.findTreeButtonById(btn.child, targetId);
+        if (nested) return nested;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Send a configured Flow Tree node (photo + message + unlimited buttons)
+   */
+  static async sendTreeNode(phone, node, customerName = 'Customer') {
+    if (!node) return null;
+    const nameToDisplay = customerName && customerName !== 'Customer' ? customerName : '';
+    const body = String(node.message || '').replace(/\{name\}/g, nameToDisplay).trim() || 'Choose an option below:';
+    const buttons = Array.isArray(node.buttons)
+      ? node.buttons
+          .filter(b => b && String(b.label || '').trim())
+          .map((b, idx) => ({
+            id: b.id || `btn_${idx}`,
+            title: String(b.label).trim()
+          }))
+      : [];
+
+    if (buttons.length === 0) {
+      if (node.mediaUrl) {
+        await WhatsAppService.sendImageMessage(phone, node.mediaUrl, body, {
+          userName: customerName,
+          sender: 'bot'
+        });
+      } else {
+        await WhatsAppService.sendTextMessage(phone, body, {
+          userName: customerName,
+          sender: 'bot'
+        });
+      }
+      return { handled: true, flow: 'tree_node_leaf', nodeId: node.id };
+    }
+
+    await WhatsAppService.sendInteractiveButtons(
+      phone,
+      body,
+      buttons,
+      null,
+      null,
+      {
+        userName: customerName,
+        sender: 'bot',
+        mediaUrl: node.mediaUrl || null
+      }
+    );
+    return { handled: true, flow: 'tree_node', nodeId: node.id };
   }
 
   /**
@@ -92,8 +144,11 @@ class BotFlowService {
     const flowConfig = this.getFlowConfig();
 
     // 5. Welcome / Greetings Triggers (only when user types text, or clicks explicit welcome/restart buttons)
-    const welcomeTriggers = (flowConfig.welcome?.triggers || defaultBotFlow.welcome.triggers)
-      .map(t => String(t).trim().toLowerCase());
+    const welcomeTriggers = (
+      flowConfig.flowTree?.triggers ||
+      flowConfig.welcome?.triggers ||
+      defaultBotFlow.flowTree.triggers
+    ).map(t => String(t).trim().toLowerCase());
 
     if (
       (!actionId && welcomeTriggers.includes(cleanInput)) ||
@@ -119,8 +174,8 @@ class BotFlowService {
       return await this.handleActionClick(phone, actionId, user.name, session);
     }
 
-    // 8. Custom Admin Section Keyword Triggers (Dynamic Sections)
-    const sections = flowConfig.sections || defaultBotFlow.sections;
+    // 8. Custom Admin Section Keyword Triggers (Dynamic Sections if any)
+    const sections = Array.isArray(flowConfig.sections) ? flowConfig.sections : [];
     if (cleanInput) {
       for (const sec of sections) {
         if (Array.isArray(sec.keywords) && sec.keywords.length > 0) {
@@ -218,32 +273,14 @@ class BotFlowService {
    */
   static async sendWelcomeMenu(phone, customerName = 'Customer') {
     const flowConfig = this.getFlowConfig();
-    const welcome = flowConfig.welcome || defaultBotFlow.welcome;
+    if (flowConfig.flowTree?.rootNode) {
+      return await this.sendTreeNode(phone, flowConfig.flowTree.rootNode, customerName);
+    }
 
-    let body = welcome.message || `Namaste! Welcome to *Nyati Group*! 🏗️\n\nI am your 24/7 AI-Powered Construction & Real Estate Assistant.\n\nPlease choose an option below or type any question:`;
-
-    // Dynamic {name} placeholder replacement
     const nameToDisplay = customerName && customerName !== 'Customer' ? customerName : '';
-    body = body.replace(/\{name\}/g, nameToDisplay).trim();
-
-    const buttons = Array.isArray(welcome.buttons) && welcome.buttons.length > 0
-      ? welcome.buttons.slice(0, 3)
-      : defaultBotFlow.welcome.buttons;
-
-    await WhatsAppService.sendInteractiveButtons(
-      phone,
-      body,
-      buttons,
-      welcome.header || '🏗️ Nyati Real Estate Services',
-      welcome.footer || 'Select an option or type your query',
-      {
-        userName: customerName,
-        sender: 'bot',
-        mediaUrl: welcome.mediaUrl || null
-      }
-    );
-
-    return { handled: true, flow: 'welcome' };
+    const fallbackMsg = `Namaste${nameToDisplay ? ' ' + nameToDisplay : ''}! Welcome to *Nyati Group*! 🏗️\n\nConfigure your Welcome flow inside *Bot Flow & Replies* to customize this message and buttons.`;
+    await WhatsAppService.sendTextMessage(phone, fallbackMsg, { userName: customerName, sender: 'bot' });
+    return { handled: true, flow: 'welcome_empty' };
   }
 
   /**
@@ -288,6 +325,22 @@ class BotFlowService {
    */
   static async handleActionClick(phone, actionId, customerName, session) {
     const flowConfig = this.getFlowConfig();
+
+    // Check Flow Tree button click first (supports unlimited nested levels)
+    if (flowConfig.flowTree?.rootNode) {
+      const matchedTreeBtn = this.findTreeButtonById(flowConfig.flowTree.rootNode, actionId);
+      if (matchedTreeBtn) {
+        if (matchedTreeBtn.child) {
+          return await this.sendTreeNode(phone, matchedTreeBtn.child, customerName);
+        }
+        await WhatsAppService.sendTextMessage(
+          phone,
+          `Thank you for selecting *${matchedTreeBtn.label}*. Our team will assist you shortly!`,
+          { userName: customerName, sender: 'bot' }
+        );
+        return { handled: true, flow: 'tree_button_no_child', buttonId: matchedTreeBtn.id };
+      }
+    }
 
     // Check if selecting a specific project (e.g. proj_proj-1)
     if (actionId.startsWith('proj_')) {
