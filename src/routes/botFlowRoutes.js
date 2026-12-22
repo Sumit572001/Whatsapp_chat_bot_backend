@@ -83,6 +83,9 @@ router.get('/media/:filename', (req, res) => {
   if (!fs.existsSync(filePath)) {
     return res.status(404).json({ success: false, error: 'Photo not found' });
   }
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
   res.sendFile(filePath);
 });
 
