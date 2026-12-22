@@ -262,25 +262,48 @@ class WhatsAppService {
   }
 
   /**
+   * Send additional images sequentially on live Meta Graph API when a node attaches multiple photos
+   */
+  static async sendExtraMetaImages(to, extraUrls = [], creds = this.getWhatsAppCredentials()) {
+    for (const rawUrl of extraUrls) {
+      const resolved = await this.resolveMetaImage(rawUrl, creds);
+      if (resolved) {
+        await this.sendToMetaGraphApi({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to,
+          type: 'image',
+          image: { ...resolved }
+        }, creds);
+      }
+    }
+  }
+
+  /**
    * Send image with caption (e.g. Festival Greeting Image + 1-2 line greeting)
    */
   static async sendImageMessage(to, imageUrl, caption = '', metadata = {}) {
     const cleanTo = String(to).replace(/[^0-9]/g, '');
+    const mediaUrls = Array.isArray(metadata.mediaUrls) && metadata.mediaUrls.length > 0
+      ? metadata.mediaUrls.filter(Boolean)
+      : (imageUrl ? [imageUrl] : []);
+    const primaryUrl = mediaUrls[0] || imageUrl;
 
     const savedMsg = db.addMessage({
       phone: cleanTo,
       userName: metadata.userName || 'Customer',
-      message: `🖼️ [Festival Greeting Image]\n${caption}`,
+      message: `🖼️ [Bot Photo Message]\n${caption}`,
       sender: metadata.sender || 'bot',
       msgType: 'image',
-      rawPayload: { imageUrl, caption }
+      rawPayload: { imageUrl: primaryUrl, mediaUrl: primaryUrl, mediaUrls, caption }
     });
 
     broadcastEvent('new_message', {
       phone: cleanTo,
       message: savedMsg,
       image: {
-        imageUrl,
+        imageUrl: primaryUrl,
+        mediaUrls,
         caption
       }
     });
@@ -288,7 +311,7 @@ class WhatsAppService {
     const creds = this.getWhatsAppCredentials();
     if (creds.phoneNumberId && creds.accessToken) {
       try {
-        const metaImage = await this.resolveMetaImage(imageUrl, creds);
+        const metaImage = await this.resolveMetaImage(primaryUrl, creds);
         const payload = metaImage
           ? {
               messaging_product: 'whatsapp',
@@ -309,6 +332,9 @@ class WhatsAppService {
             };
 
         const metaData = await this.sendToMetaGraphApi(payload, creds);
+        if (mediaUrls.length > 1) {
+          await this.sendExtraMetaImages(cleanTo, mediaUrls.slice(1), creds);
+        }
         console.log(`[WhatsApp API] Image delivered to ${cleanTo}:`, metaData);
         return { success: true, metaResponse: metaData, savedMsg };
       } catch (err) {
@@ -316,7 +342,7 @@ class WhatsAppService {
         return { success: false, error: err.response?.data || err.message, savedMsg };
       }
     } else {
-      console.log(`[WhatsApp Simulated Mode] Image to ${cleanTo}: ${imageUrl} with caption: "${caption.substring(0, 80)}..."`);
+      console.log(`[WhatsApp Simulated Mode] Image(s) (${mediaUrls.length}) to ${cleanTo}: ${primaryUrl}`);
       return { success: true, simulated: true, savedMsg };
     }
   }
@@ -346,6 +372,10 @@ class WhatsAppService {
     // Formatted text description for history
     const btnLabels = normalizedButtons.map(b => `[${b.title}]`).join('  ');
     const combinedHistoryText = `${headerText ? headerText + '\n\n' : ''}${bodyText}${btnLabels ? `\n\nOptions:\n${btnLabels}` : ''}`;
+    const mediaUrls = Array.isArray(metadata.mediaUrls) && metadata.mediaUrls.length > 0
+      ? metadata.mediaUrls.filter(Boolean)
+      : (metadata.mediaUrl ? [metadata.mediaUrl] : []);
+    const primaryMediaUrl = mediaUrls[0] || null;
 
     const savedMsg = db.addMessage({
       phone: cleanTo,
@@ -357,7 +387,8 @@ class WhatsAppService {
         buttons: normalizedButtons.map(b => ({ id: b.id, title: b.title })), 
         headerText, 
         footerText, 
-        mediaUrl: metadata.mediaUrl || null 
+        mediaUrl: primaryMediaUrl,
+        mediaUrls
       }
     });
 
@@ -369,7 +400,8 @@ class WhatsAppService {
         headerText,
         bodyText,
         footerText,
-        mediaUrl: metadata.mediaUrl || null,
+        mediaUrl: primaryMediaUrl,
+        mediaUrls,
         buttons: normalizedButtons.map(b => ({ id: b.id, title: b.title }))
       }
     });
@@ -377,7 +409,7 @@ class WhatsAppService {
     const creds = this.getWhatsAppCredentials();
     if (creds.phoneNumberId && creds.accessToken) {
       try {
-        const metaImage = metadata.mediaUrl ? await this.resolveMetaImage(metadata.mediaUrl, creds) : null;
+        const metaImage = primaryMediaUrl ? await this.resolveMetaImage(primaryMediaUrl, creds) : null;
         const headerBlock = metaImage
           ? { header: { type: 'image', image: metaImage } }
           : (headerText ? { header: { type: 'text', text: String(headerText).substring(0, 60) } } : {});
@@ -449,6 +481,9 @@ class WhatsAppService {
         }
 
         const metaData = await this.sendToMetaGraphApi(payload, creds);
+        if (mediaUrls.length > 1) {
+          await this.sendExtraMetaImages(cleanTo, mediaUrls.slice(1), creds);
+        }
         return { success: true, metaResponse: metaData, savedMsg };
       } catch (err) {
         console.error(`[WhatsApp API] Error sending buttons to ${cleanTo}:`, err.response?.data || err.message);

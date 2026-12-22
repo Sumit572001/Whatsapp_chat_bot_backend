@@ -35,8 +35,7 @@ const photoFilter = (req, file, cb) => {
 
 const uploadPhoto = multer({
   storage: photoStorage,
-  fileFilter: photoFilter,
-  limits: { fileSize: 10 * 1024 * 1024 }
+  fileFilter: photoFilter
 });
 
 function buildMergedFlowConfig(parsed) {

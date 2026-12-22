@@ -65,12 +65,79 @@ class BotFlowService {
   }
 
   /**
-   * Send a configured Flow Tree node (photo + message + unlimited buttons)
+   * Recursively locate a button node inside flowTree by its exact label (for typed button names)
+   */
+  static findTreeButtonByLabel(node, targetLabel) {
+    if (!node || !Array.isArray(node.buttons) || !targetLabel) return null;
+    const normalizedTarget = String(targetLabel).trim().toLowerCase();
+    if (!normalizedTarget) return null;
+    for (const btn of node.buttons) {
+      if (String(btn.label || '').trim().toLowerCase() === normalizedTarget) return btn;
+      for (const childNode of this.getButtonReplies(btn)) {
+        const nested = this.findTreeButtonByLabel(childNode, targetLabel);
+        if (nested) return nested;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Detect whether a button or action represents a Callback Request
+   */
+  static isCallbackButton(label = '', buttonId = '') {
+    const cleanLabel = String(label || '').trim();
+    const cleanId = String(buttonId || '').trim().toLowerCase();
+    if (cleanId === 'btn_callback' || cleanId === 'sec_callback' || cleanId === 'request_callback') {
+      return true;
+    }
+    return /call\s*back|callback|request\s*(for\s*|a\s*)?call|call\s*me/i.test(cleanLabel);
+  }
+
+  /**
+   * Create a High-Priority Callback Request ticket & broadcast real-time alert to Dashboard
+   */
+  static recordCallbackRequest(phone, customerName = 'Customer', buttonLabel = 'Request for Callback', session = null) {
+    const displayName = customerName && customerName !== 'Customer' ? customerName : phone;
+    const activeProj = session?.activeProjectId ? db.getProjectById(session.activeProjectId) : null;
+    const timestampIst = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
+
+    const ticket = db.createTicket({
+      phone,
+      customer_name: customerName || 'Customer',
+      project_name: activeProj?.name || 'Callback Request',
+      category: 'Callback Request',
+      priority: 'High',
+      subject: `📞 Callback Request: ${displayName}`,
+      description: `Customer "${customerName || 'Customer'}" (${phone}) clicked "${buttonLabel}" on WhatsApp at ${timestampIst}. Please call them back.`
+    });
+
+    broadcastEvent('new_ticket', {
+      ticketId: ticket.id,
+      ticketNumber: ticket.ticket_number,
+      isCallback: true,
+      category: 'Callback Request',
+      priority: 'High',
+      phone,
+      customerName: customerName || 'Customer',
+      buttonLabel,
+      subject: `📞 Callback Request: ${displayName} (${phone})`,
+      createdAt: new Date().toISOString()
+    });
+
+    return ticket;
+  }
+
+  /**
+   * Send a configured Flow Tree node (1 or multiple photos + message + unlimited buttons)
    */
   static async sendTreeNode(phone, node, customerName = 'Customer') {
     if (!node) return null;
     const nameToDisplay = customerName && customerName !== 'Customer' ? customerName : '';
     const body = String(node.message || '').replace(/\{name\}/g, nameToDisplay).trim() || 'Choose an option below:';
+    const mediaUrls = Array.isArray(node.mediaUrls) && node.mediaUrls.length > 0
+      ? node.mediaUrls.filter(Boolean)
+      : (node.mediaUrl ? [node.mediaUrl] : []);
+    const primaryMediaUrl = mediaUrls[0] || null;
     const buttons = Array.isArray(node.buttons)
       ? node.buttons
           .filter(b => b && String(b.label || '').trim())
@@ -81,10 +148,11 @@ class BotFlowService {
       : [];
 
     if (buttons.length === 0) {
-      if (node.mediaUrl) {
-        await WhatsAppService.sendImageMessage(phone, node.mediaUrl, body, {
+      if (primaryMediaUrl) {
+        await WhatsAppService.sendImageMessage(phone, primaryMediaUrl, body, {
           userName: customerName,
-          sender: 'bot'
+          sender: 'bot',
+          mediaUrls
         });
       } else {
         await WhatsAppService.sendTextMessage(phone, body, {
@@ -104,7 +172,8 @@ class BotFlowService {
       {
         userName: customerName,
         sender: 'bot',
-        mediaUrl: node.mediaUrl || null
+        mediaUrl: primaryMediaUrl,
+        mediaUrls
       }
     );
     return { handled: true, flow: 'tree_node', nodeId: node.id };
@@ -181,6 +250,15 @@ class BotFlowService {
     if (actionId) {
       session.state = 'IDLE';
       return await this.handleActionClick(phone, actionId, user.name, session);
+    }
+
+    // 7b. If customer manually typed the exact label of a configured Flow Tree button (e.g. "Request for Callback")
+    if (cleanInput && flowConfig.flowTree?.rootNode) {
+      const typedTreeBtn = this.findTreeButtonByLabel(flowConfig.flowTree.rootNode, text);
+      if (typedTreeBtn) {
+        session.state = 'IDLE';
+        return await this.handleActionClick(phone, typedTreeBtn.id, user.name, session);
+      }
     }
 
     // 8. Custom Admin Section Keyword Triggers (Dynamic Sections if any)
@@ -339,20 +417,52 @@ class BotFlowService {
     if (flowConfig.flowTree?.rootNode) {
       const matchedTreeBtn = this.findTreeButtonById(flowConfig.flowTree.rootNode, actionId);
       if (matchedTreeBtn) {
+        const isCallback = this.isCallbackButton(matchedTreeBtn.label, matchedTreeBtn.id);
+        let callbackTicket = null;
+        if (isCallback) {
+          callbackTicket = this.recordCallbackRequest(phone, customerName, matchedTreeBtn.label, session);
+        }
+
         const replies = this.getButtonReplies(matchedTreeBtn);
         if (replies.length > 0) {
           for (const replyNode of replies) {
             await this.sendTreeNode(phone, replyNode, customerName);
           }
-          return { handled: true, flow: 'tree_node', buttonId: matchedTreeBtn.id, count: replies.length };
+          return {
+            handled: true,
+            flow: 'tree_node',
+            buttonId: matchedTreeBtn.id,
+            count: replies.length,
+            callbackTicketNumber: callbackTicket?.ticket_number || null
+          };
         }
+
+        const fallbackReply = isCallback
+          ? `📞 *Callback Request Received!*\n\nThank you *${customerName || 'Customer'}*! Our sales relationship team has been notified (Ref: *#${callbackTicket.ticket_number}*) and will call you shortly on *${phone}*.`
+          : `Thank you for selecting *${matchedTreeBtn.label}*. Our team will assist you shortly!`;
+
         await WhatsAppService.sendTextMessage(
           phone,
-          `Thank you for selecting *${matchedTreeBtn.label}*. Our team will assist you shortly!`,
+          fallbackReply,
           { userName: customerName, sender: 'bot' }
         );
-        return { handled: true, flow: 'tree_button_no_child', buttonId: matchedTreeBtn.id };
+        return {
+          handled: true,
+          flow: isCallback ? 'callback_requested' : 'tree_button_no_child',
+          buttonId: matchedTreeBtn.id,
+          callbackTicketNumber: callbackTicket?.ticket_number || null
+        };
       }
+    }
+
+    if (this.isCallbackButton('', actionId)) {
+      const callbackTicket = this.recordCallbackRequest(phone, customerName, 'Request for Callback', session);
+      await WhatsAppService.sendTextMessage(
+        phone,
+        `📞 *Callback Request Received!*\n\nThank you *${customerName || 'Customer'}*! Our sales team has been notified (Ref: *#${callbackTicket.ticket_number}*) and will call you shortly on *${phone}*.`,
+        { userName: customerName, sender: 'bot' }
+      );
+      return { handled: true, flow: 'callback_requested', callbackTicketNumber: callbackTicket.ticket_number };
     }
 
     // Check if selecting a specific project (e.g. proj_proj-1)

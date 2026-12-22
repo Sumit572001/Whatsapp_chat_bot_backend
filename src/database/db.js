@@ -801,6 +801,12 @@ const dbOperations = {
     TicketModel.updateOne({ id }, { $set: { status, resolution_notes: existing.resolution_notes, updated_at: now } }).catch(e => console.warn('[Mongo] Error updating ticket:', e.message));
     return existing;
   },
+  deleteTicket: (id) => {
+    const existing = cache.tickets.get(id);
+    cache.tickets.delete(id);
+    TicketModel.deleteOne({ id }).catch(e => console.warn('[Mongo] Error deleting ticket:', e.message));
+    return existing;
+  },
 
   // Knowledge Base
   getAllKnowledgeBase: () => {

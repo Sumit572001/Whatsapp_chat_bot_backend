@@ -37,5 +37,15 @@ router.put('/:id/status', async (req, res) => {
   }
 });
 
+router.delete('/:id', (req, res) => {
+  try {
+    const deleted = db.deleteTicket(req.params.id);
+    if (!deleted) return res.status(404).json({ error: 'Ticket not found' });
+    return res.json({ success: true, deleted });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
 module.exports = router;
 
