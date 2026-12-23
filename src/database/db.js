@@ -574,6 +574,103 @@ MahaRERA Registration No: P52100002981
     ).catch(() => {});
     console.log('[MongoDB] Seeded Admin account ("admin") into Whatsapp_chatbot.admin_users.');
   }
+
+  // Seed 6 realistic dummy Callback Requests once so the Call Back section has test/demo entries
+  const existingCallbacksCount = Array.from(cache.tickets.values()).filter(
+    (t) => t.category === 'Callback Request'
+  ).length;
+  if (!cache.settings.has('callbacks_demo_seeded') && existingCallbacksCount <= 1) {
+    const baseMs = Date.now();
+    const baseTicketCount = cache.tickets.size;
+    const demoCallbacks = [
+      {
+        id: 'cb-demo-1',
+        phone: '919822014510',
+        customer_name: 'Aarav Deshmukh',
+        project_name: 'Nyati Elysia',
+        status: 'Open',
+        resolution_notes: '',
+        offsetMins: 15
+      },
+      {
+        id: 'cb-demo-2',
+        phone: '919823447821',
+        customer_name: 'Priya Kulkarni',
+        project_name: 'Nyati Exuberance IV',
+        status: 'Open',
+        resolution_notes: '',
+        offsetMins: 42
+      },
+      {
+        id: 'cb-demo-3',
+        phone: '919765112390',
+        customer_name: 'Rohan Joshi',
+        project_name: 'Nyati Esteban II',
+        status: 'Open',
+        resolution_notes: '',
+        offsetMins: 95
+      },
+      {
+        id: 'cb-demo-4',
+        phone: '919922334455',
+        customer_name: 'Sneha Patil',
+        project_name: 'Nyati Emerald III',
+        status: 'Open',
+        resolution_notes: '',
+        offsetMins: 150
+      },
+      {
+        id: 'cb-demo-5',
+        phone: '919811223344',
+        customer_name: 'Vikramaditya Mehta',
+        project_name: 'Nyati Evoque',
+        status: 'In Progress',
+        resolution_notes: '[Sent template "End of Day Follow-up"]: Namaste Vikramaditya Mehta, kal subah 10:00 AM hamari team aapko priority par call karegi!',
+        offsetMins: 210
+      },
+      {
+        id: 'cb-demo-6',
+        phone: '919890556677',
+        customer_name: 'Ananya Gokhale',
+        project_name: 'Nyati Equinox I',
+        status: 'Resolved',
+        resolution_notes: 'Spoke with customer on phone and shared 3 BHK floor plan details.',
+        offsetMins: 320
+      }
+    ];
+
+    for (let i = 0; i < demoCallbacks.length; i++) {
+      const d = demoCallbacks[i];
+      if (cache.tickets.has(d.id)) continue;
+      const createdAt = new Date(baseMs - d.offsetMins * 60 * 1000).toISOString();
+      const ticketNumber = 'TCK-' + String(baseTicketCount + i + 1).padStart(4, '0');
+      const ticketDoc = {
+        id: d.id,
+        ticket_number: ticketNumber,
+        phone: d.phone,
+        customer_name: d.customer_name,
+        project_name: d.project_name,
+        category: 'Callback Request',
+        priority: 'High',
+        status: d.status,
+        subject: `📞 Callback Request: ${d.customer_name}`,
+        description: `Customer "${d.customer_name}" (${d.phone}) clicked "Request for Callback" on WhatsApp for ${d.project_name}.`,
+        resolution_notes: d.resolution_notes,
+        created_at: createdAt,
+        updated_at: createdAt
+      };
+      cache.tickets.set(ticketDoc.id, ticketDoc);
+      await TicketModel.updateOne({ id: ticketDoc.id }, { $set: ticketDoc }, { upsert: true }).catch(() => {});
+    }
+
+    cache.settings.set('callbacks_demo_seeded', 'true');
+    await SystemSettingModel.updateOne(
+      { key: 'callbacks_demo_seeded' },
+      { $set: { key: 'callbacks_demo_seeded', value: 'true', updated_at: now } },
+      { upsert: true }
+    ).catch(() => {});
+    console.log('[MongoDB] Seeded 6 sample Callback Requests for Call Back section.');
+  }
 }
 
 // Trigger initial cache loading
@@ -768,9 +865,9 @@ const dbOperations = {
 
   // Tickets
   createTicket: (data) => {
-    const id = 'ticket-' + Date.now();
+    const id = data.id || ('ticket-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4));
     const count = cache.tickets.size + 1;
-    const ticket_number = 'TCK-' + String(count).padStart(4, '0');
+    const ticket_number = data.ticket_number || ('TCK-' + String(count).padStart(4, '0'));
     const now = new Date().toISOString();
 
     const newTicket = {

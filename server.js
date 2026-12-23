@@ -21,6 +21,7 @@ const projectDocumentRoutes = require('./src/routes/projectDocumentRoutes');
 const festivalRoutes = require('./src/routes/festivalRoutes');
 const oliverRoutes = require('./src/routes/oliverRoutes');
 const authRoutes = require('./src/routes/authRoutes');
+const callbackRoutes = require('./src/routes/callbackRoutes');
 const FestivalScheduler = require('./src/services/festivalScheduler');
 
 const app = express();
@@ -82,6 +83,7 @@ app.use('/api/project-documents', projectDocumentRoutes);
 app.use('/api/festivals', festivalRoutes);
 app.use('/api/oliver', oliverRoutes);
 app.use('/api/auth', authRoutes);
+app.use('/api/callbacks', callbackRoutes);
 
 // Health check endpoint
 app.get('/api/health', (req, res) => {
