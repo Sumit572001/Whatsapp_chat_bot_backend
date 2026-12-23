@@ -38,7 +38,7 @@ class WhatsAppService {
       phoneNumberId: saved.whatsapp_phone_number_id || config.whatsapp.phoneNumberId || '',
       accessToken: saved.whatsapp_access_token || config.whatsapp.accessToken || '',
       publicBaseUrl: String(saved.whatsapp_public_base_url || config.whatsapp.publicBaseUrl || '').trim().replace(/\/+$/, ''),
-      graphApiUrl: config.whatsapp.graphApiUrl || 'https://graph.facebook.com/v21.0'
+      graphApiUrl: config.whatsapp.graphApiUrl || 'https://graph.facebook.com/v25.0'
     };
   }
 
