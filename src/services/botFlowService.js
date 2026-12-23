@@ -166,7 +166,11 @@ class BotFlowService {
   static async sendTreeNode(phone, node, customerName = 'Customer') {
     if (!node) return null;
     const nameToDisplay = customerName && customerName !== 'Customer' ? customerName : '';
-    const body = String(node.message || '').replace(/\{name\}/g, nameToDisplay).trim() || 'Choose an option below:';
+    const model3dUrl = String(node.model3dUrl || '').trim();
+    const model3dLabel = String(node.model3dLabel || 'View 3D Model').trim() || 'View 3D Model';
+    const body =
+      String(node.message || '').replace(/\{name\}/g, nameToDisplay).trim() ||
+      (model3dUrl ? 'Explore our interactive 3D model below:' : 'Choose an option below:');
     const mediaUrls = Array.isArray(node.mediaUrls) && node.mediaUrls.length > 0
       ? node.mediaUrls.filter(Boolean)
       : (node.mediaUrl ? [node.mediaUrl] : []);
@@ -185,12 +189,17 @@ class BotFlowService {
         await WhatsAppService.sendImageMessage(phone, primaryMediaUrl, body, {
           userName: customerName,
           sender: 'bot',
-          mediaUrls
+          mediaUrls,
+          model3dUrl,
+          model3dLabel
         });
       } else {
         await WhatsAppService.sendTextMessage(phone, body, {
           userName: customerName,
-          sender: 'bot'
+          sender: 'bot',
+          model3dUrl,
+          model3dLabel,
+          rawPayload: model3dUrl ? { model3dUrl, model3dLabel } : null
         });
       }
       return { handled: true, flow: 'tree_node_leaf', nodeId: node.id };
@@ -206,7 +215,9 @@ class BotFlowService {
         userName: customerName,
         sender: 'bot',
         mediaUrl: primaryMediaUrl,
-        mediaUrls
+        mediaUrls,
+        model3dUrl,
+        model3dLabel
       }
     );
     return { handled: true, flow: 'tree_node', nodeId: node.id };

@@ -218,10 +218,40 @@ class WhatsAppService {
   }
 
   /**
+   * Send interactive CTA URL button on Meta Cloud API so links (e.g. 3D Model) open in customer browser
+   */
+  static async sendCtaUrlMetaMessage(to, bodyText, url, displayText = 'View 3D Model', headerImage = null, creds = this.getWhatsAppCredentials()) {
+    const cleanUrl = String(url || '').trim();
+    if (!cleanUrl) return null;
+    const payload = {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to,
+      type: 'interactive',
+      interactive: {
+        type: 'cta_url',
+        ...(headerImage ? { header: { type: 'image', image: headerImage } } : {}),
+        body: { text: String(bodyText || 'Explore our 3D Model:').substring(0, 1024) },
+        action: {
+          name: 'cta_url',
+          parameters: {
+            display_text: String(displayText || 'View 3D Model').trim().substring(0, 20) || 'View 3D Model',
+            url: /^https?:\/\//i.test(cleanUrl) ? cleanUrl : `https://${cleanUrl}`
+          }
+        }
+      }
+    };
+    return await this.sendToMetaGraphApi(payload, creds);
+  }
+
+  /**
    * Send plain text message
    */
   static async sendTextMessage(to, text, metadata = {}) {
     const cleanTo = String(to).replace(/[^0-9]/g, '');
+    const model3dUrl = String(metadata.model3dUrl || '').trim();
+    const model3dLabel = String(metadata.model3dLabel || 'View 3D Model').trim() || 'View 3D Model';
+    const rawPayload = metadata.rawPayload || (model3dUrl ? { model3dUrl, model3dLabel } : null);
     
     // Save to database
     const savedMsg = db.addMessage({
@@ -229,8 +259,8 @@ class WhatsAppService {
       userName: metadata.userName || 'Customer',
       message: text,
       sender: metadata.sender || 'bot',
-      msgType: 'text',
-      rawPayload: metadata.rawPayload || null
+      msgType: model3dUrl ? 'interactive_cta_url' : 'text',
+      rawPayload
     });
 
     // Notify connected admin dashboard / simulator clients in real-time
@@ -242,13 +272,15 @@ class WhatsAppService {
     const creds = this.getWhatsAppCredentials();
     if (creds.phoneNumberId && creds.accessToken) {
       try {
-        const metaData = await this.sendToMetaGraphApi({
-          messaging_product: 'whatsapp',
-          recipient_type: 'individual',
-          to: cleanTo,
-          type: 'text',
-          text: { preview_url: false, body: text }
-        }, creds);
+        const metaData = model3dUrl
+          ? await this.sendCtaUrlMetaMessage(cleanTo, text, model3dUrl, model3dLabel, null, creds)
+          : await this.sendToMetaGraphApi({
+              messaging_product: 'whatsapp',
+              recipient_type: 'individual',
+              to: cleanTo,
+              type: 'text',
+              text: { preview_url: false, body: text }
+            }, creds);
         console.log(`[WhatsApp API] Message delivered to ${cleanTo}:`, metaData);
         return { success: true, metaResponse: metaData, savedMsg };
       } catch (err) {
@@ -288,6 +320,8 @@ class WhatsAppService {
       ? metadata.mediaUrls.filter(Boolean)
       : (imageUrl ? [imageUrl] : []);
     const primaryUrl = mediaUrls[0] || imageUrl;
+    const model3dUrl = String(metadata.model3dUrl || '').trim();
+    const model3dLabel = String(metadata.model3dLabel || 'View 3D Model').trim() || 'View 3D Model';
 
     const savedMsg = db.addMessage({
       phone: cleanTo,
@@ -295,7 +329,7 @@ class WhatsAppService {
       message: `🖼️ [Bot Photo Message]\n${caption}`,
       sender: metadata.sender || 'bot',
       msgType: 'image',
-      rawPayload: { imageUrl: primaryUrl, mediaUrl: primaryUrl, mediaUrls, caption }
+      rawPayload: { imageUrl: primaryUrl, mediaUrl: primaryUrl, mediaUrls, caption, model3dUrl, model3dLabel }
     });
 
     broadcastEvent('new_message', {
@@ -304,7 +338,9 @@ class WhatsAppService {
       image: {
         imageUrl: primaryUrl,
         mediaUrls,
-        caption
+        caption,
+        model3dUrl,
+        model3dLabel
       }
     });
 
@@ -312,26 +348,30 @@ class WhatsAppService {
     if (creds.phoneNumberId && creds.accessToken) {
       try {
         const metaImage = await this.resolveMetaImage(primaryUrl, creds);
-        const payload = metaImage
-          ? {
-              messaging_product: 'whatsapp',
-              recipient_type: 'individual',
-              to: cleanTo,
-              type: 'image',
-              image: {
-                ...metaImage,
-                caption: caption
+        let metaData;
+        if (model3dUrl) {
+          metaData = await this.sendCtaUrlMetaMessage(cleanTo, caption, model3dUrl, model3dLabel, metaImage, creds);
+        } else {
+          const payload = metaImage
+            ? {
+                messaging_product: 'whatsapp',
+                recipient_type: 'individual',
+                to: cleanTo,
+                type: 'image',
+                image: {
+                  ...metaImage,
+                  caption: caption
+                }
               }
-            }
-          : {
-              messaging_product: 'whatsapp',
-              recipient_type: 'individual',
-              to: cleanTo,
-              type: 'text',
-              text: { preview_url: false, body: caption }
-            };
-
-        const metaData = await this.sendToMetaGraphApi(payload, creds);
+            : {
+                messaging_product: 'whatsapp',
+                recipient_type: 'individual',
+                to: cleanTo,
+                type: 'text',
+                text: { preview_url: false, body: caption }
+              };
+          metaData = await this.sendToMetaGraphApi(payload, creds);
+        }
         if (mediaUrls.length > 1) {
           await this.sendExtraMetaImages(cleanTo, mediaUrls.slice(1), creds);
         }
@@ -376,6 +416,8 @@ class WhatsAppService {
       ? metadata.mediaUrls.filter(Boolean)
       : (metadata.mediaUrl ? [metadata.mediaUrl] : []);
     const primaryMediaUrl = mediaUrls[0] || null;
+    const model3dUrl = String(metadata.model3dUrl || '').trim();
+    const model3dLabel = String(metadata.model3dLabel || 'View 3D Model').trim() || 'View 3D Model';
 
     const savedMsg = db.addMessage({
       phone: cleanTo,
@@ -388,7 +430,9 @@ class WhatsAppService {
         headerText, 
         footerText, 
         mediaUrl: primaryMediaUrl,
-        mediaUrls
+        mediaUrls,
+        model3dUrl,
+        model3dLabel
       }
     });
 
@@ -402,6 +446,8 @@ class WhatsAppService {
         footerText,
         mediaUrl: primaryMediaUrl,
         mediaUrls,
+        model3dUrl,
+        model3dLabel,
         buttons: normalizedButtons.map(b => ({ id: b.id, title: b.title }))
       }
     });
@@ -483,6 +529,9 @@ class WhatsAppService {
         const metaData = await this.sendToMetaGraphApi(payload, creds);
         if (mediaUrls.length > 1) {
           await this.sendExtraMetaImages(cleanTo, mediaUrls.slice(1), creds);
+        }
+        if (model3dUrl) {
+          await this.sendCtaUrlMetaMessage(cleanTo, '🧊 Open Interactive 3D Model in Browser:', model3dUrl, model3dLabel, null, creds);
         }
         return { success: true, metaResponse: metaData, savedMsg };
       } catch (err) {
