@@ -644,13 +644,32 @@ class OliverService {
 
     const cfg = this.getAlgorithmConfig();
 
-    // Ensure corpus is indexed if chunks are empty yet sources exist
+    // Ensure corpus is indexed if chunks are empty yet sources exist, or if new docs were uploaded since last train
     const existingChunks = db.getAllOliverChunks();
-    if (existingChunks.length === 0) {
+    const totalSourcesCount =
+      db.getAllOliverDocuments().length +
+      db.getAllOliverWebsites().length +
+      db.getAllProjectDocuments().length +
+      db.getAllKnowledgeBase().length;
+
+    if (existingChunks.length === 0 && totalSourcesCount > 0) {
       await this.trainOliverModel();
     }
 
-    const retrieval = this.retrieveRankedContext(query, activeProjectId);
+    let retrieval = this.retrieveRankedContext(query, activeProjectId);
+    // If new brochures/PDFs/KB items were uploaded after last training, re-index once and retry retrieval
+    if (retrieval.topChunks.length === 0 && totalSourcesCount > 0) {
+      const sourceIdsInChunks = new Set(existingChunks.map(c => c.source_id));
+      const allSourceIds = [
+        ...db.getAllOliverDocuments().map(d => d.id),
+        ...db.getAllProjectDocuments().map(d => d.id),
+        ...db.getAllKnowledgeBase().map(d => d.id)
+      ];
+      if (allSourceIds.some(id => !sourceIdsInChunks.has(id))) {
+        await this.trainOliverModel();
+        retrieval = this.retrieveRankedContext(query, activeProjectId);
+      }
+    }
     const { topChunks, matchedTrainingPairs, totalChunksEvaluated, queryTokens } = retrieval;
 
     // Load active Data -> Algorithm (Sales, Human) & Technical prompts and context from MongoDB
@@ -726,7 +745,9 @@ ${salesDataBlock}${humanDataBlock}${technicalDataBlock}${trainingContext}${chunk
       const modelsToTry = [
         'gemini-3.5-flash-lite',
         'gemini-3.5-flash',
-        'gemini-3.8-flash',
+        'gemini-3.1-flash-lite',
+        'gemini-3-flash-preview',
+        'gemini-flash-lite-latest',
         'gemini-flash-latest'
       ];
 
@@ -775,7 +796,9 @@ ${salesDataBlock}${humanDataBlock}${technicalDataBlock}${trainingContext}${chunk
         const best = topChunks[0];
         replyText = `🤖 *Oliver (Offline Knowledge Match from "${best.source_title}"):*\n\n${best.content.substring(0, 600)}${best.content.length > 600 ? '...' : ''}`;
       } else {
-        replyText = `Hello! I am *Oliver*, Nyati Group's trained AI assistant. I could not find that specific detail in our currently uploaded books, brochures, or indexed Nyati website records. Please upload the relevant book/document or index the website page so I can learn it!`;
+        replyText = channel === 'whatsapp'
+          ? `Hello! I am *Oliver*, Nyati Group's AI assistant. I could not find that specific detail in our uploaded project brochures or documents right now. Please choose one of the options below or ask another question!`
+          : `Hello! I am *Oliver*, Nyati Group's trained AI assistant. I could not find that specific detail in our currently uploaded books, brochures, or indexed Nyati website records. Please upload the relevant book/document or index the website page so I can learn it!`;
       }
     }
 

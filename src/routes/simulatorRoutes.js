@@ -43,7 +43,7 @@ router.post('/send', async (req, res) => {
 router.post('/reset', (req, res) => {
   try {
     const { phone = '919876543210' } = req.body;
-    db.db.prepare('DELETE FROM conversations WHERE phone = ?').run(phone);
+    db.clearConversationHistory(phone);
     return res.json({ success: true, message: `History cleared for ${phone}` });
   } catch (error) {
     return res.status(500).json({ error: error.message });

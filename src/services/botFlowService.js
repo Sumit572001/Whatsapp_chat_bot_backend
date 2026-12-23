@@ -50,6 +50,39 @@ class BotFlowService {
   }
 
   /**
+   * Match configured welcome triggers + natural elongated greeting variants (e.g. hi, hii, hiii, helloo, heyy)
+   */
+  static matchesWelcomeTrigger(cleanInput, welcomeTriggers = []) {
+    if (!cleanInput) return false;
+    if (welcomeTriggers.includes(cleanInput)) return true;
+    // Allow natural greeting variations like "hiii", "hiiii", "helloo", "heyyy", "hlo", "hi there"
+    if (/^(h+i+|h+e+l+o+|h+e+y+|h+l+o+|namaste+)(\s+(there|sir|team|bot|nyati))?[!.]*$/i.test(cleanInput)) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Get resume-flow buttons from user's configured Bot Flow tree (so Bot Flow resumes cleanly after AI answer)
+   */
+  static getResumeFlowButtons(flowConfig) {
+    const rootButtons = Array.isArray(flowConfig?.flowTree?.rootNode?.buttons)
+      ? flowConfig.flowTree.rootNode.buttons
+          .filter(b => b && String(b.label || '').trim())
+          .map((b, idx) => ({
+            id: b.id || `btn_${idx}`,
+            title: String(b.label).trim()
+          }))
+      : [];
+
+    if (rootButtons.length > 0) {
+      return rootButtons;
+    }
+
+    return [{ id: 'btn_welcome', title: '👋 Main Menu' }];
+  }
+
+  /**
    * Recursively locate a button node inside flowTree by its ID
    */
   static findTreeButtonById(node, targetId) {
@@ -229,7 +262,7 @@ class BotFlowService {
     ).map(t => String(t).trim().toLowerCase());
 
     if (
-      (!actionId && welcomeTriggers.includes(cleanInput)) ||
+      (!actionId && this.matchesWelcomeTrigger(cleanInput, welcomeTriggers)) ||
       actionId === 'btn_welcome' ||
       actionId === 'btn_restart'
     ) {
@@ -303,8 +336,7 @@ class BotFlowService {
       }
     }
 
-    // 9. Step 2 — Gemini AI Document Fallback (Priority 2 - Out-of-the-Box Queries)
-    // Identify active project context from session or query tokens:
+    // 9. Step 2 — AI Document/Brochure Fallback (Pause Bot Flow -> AI Answers from DB Files/PDFs -> Resume Bot Flow)
     let activeProjectId = session.activeProjectId || null;
 
     const allProjects = db.getAllProjects();
@@ -326,32 +358,29 @@ class BotFlowService {
     const history = db.getConversationHistory(phone, 6);
     const aiResponse = await AIService.generateReply(text, phone, history, activeProjectId);
 
-    // Step 3 — Return to Standard Flow:
-    // Send response via WhatsApp with quick interactive buttons so customer can resume standard flow
+    // Step 3 — Auto-Resume Bot Flow: attach the customer's configured Bot Flow buttons so flow continues smoothly
+    const resumeButtons = this.getResumeFlowButtons(flowConfig);
     await WhatsAppService.sendInteractiveButtons(
       phone,
       aiResponse.text,
-      [
-        { id: 'sec_projects', title: '🏢 Our Projects' },
-        { id: 'sec_visit', title: '🚗 Book Site Visit' },
-        { id: 'btn_menu_more', title: '📋 Main Menu' }
-      ],
-      'Nyati AI Assistant',
-      'Select an option or type your question',
+      resumeButtons,
+      '🤖 Nyati AI Assistant',
+      'Bot Flow active — select an option or ask another question',
       {
         userName: user.name,
         sender: 'bot'
       }
     );
 
-    // Ensure session state remains intact so subsequent messages work with normal flow
+    // Reset session state to IDLE so Bot Flow stays active for the next click or message
     session.state = 'IDLE';
 
     return { 
       handled: true, 
-      mode: 'gemini_document_fallback', 
+      mode: 'ai_rag_and_resume_flow', 
       provider: aiResponse.provider, 
-      activeProjectId 
+      activeProjectId,
+      resumedWithButtons: resumeButtons.length
     };
   }
 

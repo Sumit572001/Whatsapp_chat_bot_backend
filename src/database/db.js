@@ -659,6 +659,14 @@ const dbOperations = {
     const history = cache.conversations.filter(c => c.phone === phone);
     return history.slice(-limit);
   },
+  clearConversationHistory: (phone) => {
+    const cleanPhone = String(phone || '').replace(/[^0-9]/g, '');
+    cache.conversations = cache.conversations.filter(c => c.phone !== cleanPhone && c.phone !== phone);
+    ConversationModel.deleteMany({ phone: { $in: [cleanPhone, phone] } }).catch(e =>
+      console.warn('[Mongo] Error clearing conversation history:', e.message)
+    );
+    return true;
+  },
   getAllConversations: (limit = 100) => {
     return cache.conversations.slice(-limit).reverse();
   },
