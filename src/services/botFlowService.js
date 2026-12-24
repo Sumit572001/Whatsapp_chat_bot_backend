@@ -150,6 +150,34 @@ class BotFlowService {
   }
 
   /**
+   * Detect whether a button represents a 3D Model / Virtual Tour action
+   */
+  static is3dModelButton(label = '', buttonId = '') {
+    const cleanLabel = String(label || '').trim();
+    const cleanId = String(buttonId || '').trim().toLowerCase();
+    if (cleanId.includes('3d') || cleanId.includes('virtual_tour')) {
+      return true;
+    }
+    return /(?:3d|virtual\s*tour|model\s*3d|walkthrough)/i.test(cleanLabel);
+  }
+
+  /**
+   * Normalize pasted 3D model URLs (supports <iframe src="...">, whitespace cleanup, and missing https://)
+   */
+  static normalizeExternalUrl(rawUrl) {
+    let trimmed = String(rawUrl || '').trim();
+    if (!trimmed) return '';
+    const iframeMatch = trimmed.match(/<iframe[^>]+src=["']([^"']+)["']/i);
+    if (iframeMatch && iframeMatch[1]) {
+      trimmed = iframeMatch[1].trim();
+    }
+    trimmed = trimmed.replace(/\s+/g, '');
+    if (!trimmed) return '';
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    return `https://${trimmed}`;
+  }
+
+  /**
    * Detect the project/site name from parent node context, message text, or active project session
    */
   static detectSiteName(parentLabel = '', nodeMessage = '', session = null) {
@@ -249,7 +277,7 @@ class BotFlowService {
   static async sendTreeNode(phone, node, customerName = 'Customer') {
     if (!node) return null;
     const nameToDisplay = customerName && customerName !== 'Customer' ? customerName : '';
-    const model3dUrl = String(node.model3dUrl || '').trim();
+    const model3dUrl = this.normalizeExternalUrl(node.model3dUrl);
     const model3dLabel = String(node.model3dLabel || 'View 3D Model').trim() || 'View 3D Model';
     const body =
       String(node.message || '').replace(/\{name\}/g, nameToDisplay).trim() ||
@@ -584,9 +612,21 @@ class BotFlowService {
         }
 
         const replies = this.getButtonReplies(matchedTreeBtn);
+        const is3dButton = this.is3dModelButton(matchedTreeBtn.label, matchedTreeBtn.id);
+        const parent3dUrl = this.normalizeExternalUrl(matchedCtx?.parentNode?.model3dUrl);
+        const parent3dLabel =
+          String(matchedCtx?.parentNode?.model3dLabel || matchedTreeBtn.label || 'View 3D Model').trim() ||
+          'View 3D Model';
+
         if (replies.length > 0) {
-          for (const replyNode of replies) {
-            await this.sendTreeNode(phone, replyNode, customerName);
+          const hasChild3dUrl = replies.some((r) => Boolean(this.normalizeExternalUrl(r?.model3dUrl)));
+          for (let idx = 0; idx < replies.length; idx++) {
+            const replyNode = replies[idx];
+            const nodeToSend =
+              idx === 0 && is3dButton && !hasChild3dUrl && parent3dUrl
+                ? { ...replyNode, model3dUrl: parent3dUrl, model3dLabel: parent3dLabel }
+                : replyNode;
+            await this.sendTreeNode(phone, nodeToSend, customerName);
           }
           if (siteVisitRecord) {
             await WhatsAppService.sendTextMessage(
@@ -603,6 +643,26 @@ class BotFlowService {
             callbackTicketNumber: callbackTicket?.ticket_number || null,
             siteVisitOtp: siteVisitRecord?.otp || null,
             siteVisitRef: siteVisitRecord?.visit_ref || null
+          };
+        }
+
+        if (is3dButton && parent3dUrl) {
+          await WhatsAppService.sendTextMessage(
+            phone,
+            `🧊 *Interactive 3D Virtual Tour*\n\nClick the button below to open the 3D model directly in your browser:\n${parent3dUrl}`,
+            {
+              userName: customerName,
+              sender: 'bot',
+              model3dUrl: parent3dUrl,
+              model3dLabel: parent3dLabel,
+              rawPayload: { model3dUrl: parent3dUrl, model3dLabel: parent3dLabel }
+            }
+          );
+          return {
+            handled: true,
+            flow: 'tree_node_3d_parent',
+            buttonId: matchedTreeBtn.id,
+            model3dUrl: parent3dUrl
           };
         }
 
