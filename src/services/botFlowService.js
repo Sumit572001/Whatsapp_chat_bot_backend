@@ -55,6 +55,7 @@ class BotFlowService {
   static matchesWelcomeTrigger(cleanInput, welcomeTriggers = []) {
     if (!cleanInput) return false;
     if (welcomeTriggers.includes(cleanInput)) return true;
+    if (cleanInput === 'chat with us') return true;
     // Allow natural greeting variations like "hiii", "hiiii", "helloo", "heyyy", "hlo", "hi there"
     if (/^(h+i+|h+e+l+o+|h+e+y+|h+l+o+|namaste+)(\s+(there|sir|team|bot|nyati))?[!.]*$/i.test(cleanInput)) {
       return true;
@@ -83,18 +84,28 @@ class BotFlowService {
   }
 
   /**
-   * Recursively locate a button node inside flowTree by its ID
+   * Recursively locate a button node inside flowTree by its ID (returns { btn, parentNode, parentLabel })
    */
-  static findTreeButtonById(node, targetId) {
+  static findTreeButtonContextById(node, targetId, parentNode = null, parentLabel = '') {
     if (!node || !Array.isArray(node.buttons)) return null;
     for (const btn of node.buttons) {
-      if (btn.id === targetId) return btn;
+      if (btn.id === targetId) {
+        return { btn, parentNode: node, parentLabel };
+      }
       for (const childNode of this.getButtonReplies(btn)) {
-        const nested = this.findTreeButtonById(childNode, targetId);
+        const nested = this.findTreeButtonContextById(childNode, targetId, node, btn.label || parentLabel);
         if (nested) return nested;
       }
     }
     return null;
+  }
+
+  /**
+   * Recursively locate a button node inside flowTree by its ID
+   */
+  static findTreeButtonById(node, targetId) {
+    const ctx = this.findTreeButtonContextById(node, targetId);
+    return ctx ? ctx.btn : null;
   }
 
   /**
@@ -124,6 +135,78 @@ class BotFlowService {
       return true;
     }
     return /call\s*back|callback|request\s*(for\s*|a\s*)?call|call\s*me/i.test(cleanLabel);
+  }
+
+  /**
+   * Detect whether a button or action represents a Site Visit request
+   */
+  static isSiteVisitButton(label = '', buttonId = '') {
+    const cleanLabel = String(label || '').trim();
+    const cleanId = String(buttonId || '').trim().toLowerCase();
+    if (cleanId === 'btn_book_visit' || cleanId === 'sec_visit' || cleanId === 'site_visit') {
+      return true;
+    }
+    return /site\s*visit|book\s*(a\s*)?visit|request\s*(for\s*|a\s*)?(site\s*)?visit/i.test(cleanLabel);
+  }
+
+  /**
+   * Detect the project/site name from parent node context, message text, or active project session
+   */
+  static detectSiteName(parentLabel = '', nodeMessage = '', session = null) {
+    const projects = db.getAllProjects();
+    const combined = `${parentLabel || ''} ${nodeMessage || ''}`.toLowerCase();
+
+    for (const p of projects) {
+      const pNameLower = String(p.name || '').toLowerCase();
+      const pCodeLower = String(p.code || '').toLowerCase();
+      const tokens = pNameLower
+        .split(/\s+/)
+        .filter((t) => t.length > 3 && t !== 'nyati' && t !== 'luxury' && t !== 'estate' && t !== 'towers');
+      if (
+        (pNameLower && combined.includes(pNameLower)) ||
+        (pCodeLower && combined.includes(pCodeLower)) ||
+        tokens.some((t) => combined.includes(t))
+      ) {
+        return p.name;
+      }
+    }
+
+    const cleanParent = String(parentLabel || '').trim();
+    if (cleanParent && !/welcome|menu|main|home/i.test(cleanParent)) {
+      return cleanParent;
+    }
+
+    if (session?.activeProjectId) {
+      const activeProj = db.getProjectById(session.activeProjectId);
+      if (activeProj?.name) return activeProj.name;
+    }
+
+    return 'General Site Visit';
+  }
+
+  /**
+   * Create a Site Visit record with a 6-digit OTP and broadcast live event to Dashboard
+   */
+  static recordSiteVisitOtp(phone, customerName = 'Customer', siteName = 'General Site Visit', visitDate = 'Date Pending') {
+    const visit = db.createSiteVisit({
+      customer_name: customerName || 'Customer',
+      customer_phone: phone,
+      site_name: siteName || 'General Site Visit',
+      visit_date: visitDate || 'Date Pending'
+    });
+
+    broadcastEvent('new_site_visit', {
+      visitId: visit.id,
+      visitRef: visit.visit_ref,
+      otp: visit.otp,
+      customerName: visit.customer_name,
+      phone: visit.customer_phone,
+      siteName: visit.site_name,
+      visitDate: visit.visit_date,
+      createdAt: visit.created_at
+    });
+
+    return visit;
   }
 
   /**
@@ -288,6 +371,28 @@ class BotFlowService {
     }
     if (!actionId && session.state === 'AWAITING_SITE_VISIT') {
       return await this.processSiteVisitBooking(phone, text, user.name, session);
+    }
+    if (!actionId && session.state === 'AWAITING_SITE_VISIT_DATE' && session.temp?.siteVisitId) {
+      const looksLikeQuestion = /\?|what|how|price|pricing|cost|carpet|rera|area|bhk|amenities|floor|kya|kitna|kahan/i.test(text || '');
+      const matchesButton = flowConfig.flowTree?.rootNode
+        ? this.findTreeButtonByLabel(flowConfig.flowTree.rootNode, text)
+        : null;
+      session.state = 'IDLE';
+
+      if (!looksLikeQuestion && !matchesButton && cleanInput.length > 0 && cleanInput.length <= 80) {
+        const updatedVisit = db.updateSiteVisit(session.temp.siteVisitId, { visit_date: String(text).trim() });
+        session.temp = {};
+        if (updatedVisit) {
+          broadcastEvent('site_visit_updated', { visit: updatedVisit });
+          await WhatsAppService.sendTextMessage(
+            phone,
+            `✅ *Site Visit Schedule Updated!*\n\n📅 *Visit Date/Time:* ${updatedVisit.visit_date}\n🏢 *Site:* ${updatedVisit.site_name}\n🔐 *Your Visit OTP:* *${updatedVisit.otp}*\n📋 *Ref:* #${updatedVisit.visit_ref}\n\nPlease show this OTP to our sales team at the site.`,
+            { userName: user.name, sender: 'bot' }
+          );
+          return { handled: true, mode: 'site_visit_date_updated', visitRef: updatedVisit.visit_ref, otp: updatedVisit.otp };
+        }
+      }
+      session.temp = {};
     }
 
     // 7. Interactive Button / List Click Actions
@@ -455,12 +560,27 @@ class BotFlowService {
 
     // Check Flow Tree button click first (supports multiple replies & unlimited nested levels)
     if (flowConfig.flowTree?.rootNode) {
-      const matchedTreeBtn = this.findTreeButtonById(flowConfig.flowTree.rootNode, actionId);
+      const matchedCtx = this.findTreeButtonContextById(flowConfig.flowTree.rootNode, actionId);
+      const matchedTreeBtn = matchedCtx?.btn;
       if (matchedTreeBtn) {
         const isCallback = this.isCallbackButton(matchedTreeBtn.label, matchedTreeBtn.id);
+        const isSiteVisit = this.isSiteVisitButton(matchedTreeBtn.label, matchedTreeBtn.id);
         let callbackTicket = null;
+        let siteVisitRecord = null;
+
         if (isCallback) {
           callbackTicket = this.recordCallbackRequest(phone, customerName, matchedTreeBtn.label, session);
+        }
+
+        if (isSiteVisit) {
+          const detectedSite = this.detectSiteName(
+            matchedCtx?.parentLabel || '',
+            matchedCtx?.parentNode?.message || '',
+            session
+          );
+          siteVisitRecord = this.recordSiteVisitOtp(phone, customerName, detectedSite, 'Date Pending');
+          session.state = 'AWAITING_SITE_VISIT_DATE';
+          session.temp = { siteVisitId: siteVisitRecord.id, startedAt: Date.now() };
         }
 
         const replies = this.getButtonReplies(matchedTreeBtn);
@@ -468,29 +588,46 @@ class BotFlowService {
           for (const replyNode of replies) {
             await this.sendTreeNode(phone, replyNode, customerName);
           }
+          if (siteVisitRecord) {
+            await WhatsAppService.sendTextMessage(
+              phone,
+              `🎫 *Site Visit Confirmed — Your OTP: *${siteVisitRecord.otp}*\n\n🏢 *Site:* ${siteVisitRecord.site_name}\n🔐 *Visit OTP:* *${siteVisitRecord.otp}*\n📋 *Ref ID:* #${siteVisitRecord.visit_ref}\n\nPlease share this OTP with our sales team upon arrival.\n📅 _Reply with your preferred Visit Date & Time (e.g. "Tomorrow 11 AM") to update your schedule!_`,
+              { userName: customerName, sender: 'bot', rawPayload: { type: 'site_visit_otp', visitId: siteVisitRecord.id, otp: siteVisitRecord.otp } }
+            );
+          }
           return {
             handled: true,
             flow: 'tree_node',
             buttonId: matchedTreeBtn.id,
             count: replies.length,
-            callbackTicketNumber: callbackTicket?.ticket_number || null
+            callbackTicketNumber: callbackTicket?.ticket_number || null,
+            siteVisitOtp: siteVisitRecord?.otp || null,
+            siteVisitRef: siteVisitRecord?.visit_ref || null
           };
         }
 
-        const fallbackReply = isCallback
+        const fallbackReply = isSiteVisit
+          ? `🎫 *Site Visit Confirmed — Your OTP: *${siteVisitRecord.otp}*\n\n🏢 *Site:* ${siteVisitRecord.site_name}\n🔐 *Visit OTP:* *${siteVisitRecord.otp}*\n📋 *Ref ID:* #${siteVisitRecord.visit_ref}\n\nPlease share this OTP with our sales team upon arrival.\n\n📅 _Reply with your preferred Visit Date & Time (e.g. "Saturday 11 AM" or "26 Dec, 4 PM") to update your schedule!_`
+          : isCallback
           ? `📞 *Callback Request Received!*\n\nThank you *${customerName || 'Customer'}*! Our sales relationship team has been notified (Ref: *#${callbackTicket.ticket_number}*) and will call you shortly on *${phone}*.`
           : `Thank you for selecting *${matchedTreeBtn.label}*. Our team will assist you shortly!`;
 
         await WhatsAppService.sendTextMessage(
           phone,
           fallbackReply,
-          { userName: customerName, sender: 'bot' }
+          {
+            userName: customerName,
+            sender: 'bot',
+            rawPayload: siteVisitRecord ? { type: 'site_visit_otp', visitId: siteVisitRecord.id, otp: siteVisitRecord.otp } : null
+          }
         );
         return {
           handled: true,
-          flow: isCallback ? 'callback_requested' : 'tree_button_no_child',
+          flow: isSiteVisit ? 'site_visit_otp' : isCallback ? 'callback_requested' : 'tree_button_no_child',
           buttonId: matchedTreeBtn.id,
-          callbackTicketNumber: callbackTicket?.ticket_number || null
+          callbackTicketNumber: callbackTicket?.ticket_number || null,
+          siteVisitOtp: siteVisitRecord?.otp || null,
+          siteVisitRef: siteVisitRecord?.visit_ref || null
         };
       }
     }
@@ -794,40 +931,28 @@ ${p.description || ''}`;
   static async processSiteVisitBooking(phone, userMessage, customerName, session) {
     session.state = 'IDLE';
 
-    const ticket = db.createTicket({
-      phone,
-      customer_name: customerName,
-      subject: `Site Visit: ${userMessage.substring(0, 48)}`,
-      description: userMessage,
-      category: 'Site Visit Booking',
-      priority: 'High'
-    });
-
-    broadcastEvent('new_ticket', {
-      ticketNumber: ticket.ticket_number,
-      phone,
-      customerName,
-      subject: `Site Visit: ${userMessage}`
-    });
+    const detectedSite = this.detectSiteName(userMessage, userMessage, session);
+    const visit = this.recordSiteVisitOtp(phone, customerName, detectedSite, String(userMessage || '').substring(0, 120));
 
     const reply = `✅ *Site Visit Request Confirmed!*\n\n` +
-      `🎫 *Booking Ref ID:* *#${ticket.ticket_number}*\n` +
+      `🔐 *Your Site Visit OTP:* *${visit.otp}*\n` +
+      `🎫 *Visit Ref ID:* *#${visit.visit_ref}*\n` +
+      `🏢 *Site:* ${visit.site_name}\n` +
       `👤 *Visitor:* ${customerName}\n` +
-      `📍 *Details:* "${userMessage.substring(0, 120)}"\n\n` +
-      `Our sales relationship manager will contact you shortly to confirm your VIP gate pass & complimentary chauffeur pickup!`;
+      `📅 *Details:* "${userMessage.substring(0, 120)}"\n\n` +
+      `Please show this OTP (*${visit.otp}*) to our sales team upon arrival at the site.`;
 
     await WhatsAppService.sendInteractiveButtons(
       phone,
       reply,
       [
-        { id: 'sec_projects', title: '🏢 View Projects' },
-        { id: 'btn_menu_more', title: '📋 Main Menu' },
-        { id: 'btn_welcome', title: '👋 Home' }
+        { id: 'btn_welcome', title: '👋 Main Menu' }
       ],
       '🚗 Site Visit Booked',
-      'Nyati Sales Concierge'
+      'Nyati Sales Concierge',
+      { userName: customerName, sender: 'bot' }
     );
-    return { handled: true, flow: 'site_visit_booked', ticketNumber: ticket.ticket_number };
+    return { handled: true, flow: 'site_visit_booked', siteVisitOtp: visit.otp, siteVisitRef: visit.visit_ref };
   }
 
   /**

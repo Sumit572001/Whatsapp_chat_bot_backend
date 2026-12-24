@@ -1,8 +1,9 @@
 const express = require('express');
 const router = express.Router();
 const db = require('../database/db');
-const { WhatsAppService } = require('../services/whatsappService');
+const templateStore = require('../services/templateStore');
 
+const SETTING_KEY = 'callback_templates';
 const DEFAULT_CALLBACK_TEMPLATES = [
   {
     id: 'cb_tpl_eod',
@@ -38,26 +39,6 @@ const DEFAULT_CALLBACK_TEMPLATES = [
   }
 ];
 
-function getTemplatesList() {
-  const raw = db.getSetting('callback_templates');
-  if (raw) {
-    try {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed;
-    } catch (e) {
-      console.warn('[Callbacks] Failed to parse callback_templates:', e.message);
-    }
-  }
-  db.setSetting('callback_templates', JSON.stringify(DEFAULT_CALLBACK_TEMPLATES));
-  return DEFAULT_CALLBACK_TEMPLATES;
-}
-
-function saveTemplatesList(list) {
-  db.setSetting('callback_templates', JSON.stringify(list));
-  return list;
-}
-
-// GET all callback requests
 router.get('/', (req, res) => {
   try {
     const callbacks = db.getAllTickets().filter((t) => t.category === 'Callback Request');
@@ -67,124 +48,58 @@ router.get('/', (req, res) => {
   }
 });
 
-// GET all saved callback reply templates
 router.get('/templates', (req, res) => {
   try {
-    const templates = getTemplatesList();
+    const templates = templateStore.getTemplatesList(SETTING_KEY, DEFAULT_CALLBACK_TEMPLATES);
     res.json({ success: true, templates });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }
 });
 
-// POST create a new callback template
 router.post('/templates', (req, res) => {
   try {
-    const { title, tag = 'Standard', message } = req.body || {};
-    if (!String(title || '').trim() || !String(message || '').trim()) {
-      return res.status(400).json({ success: false, error: 'Template title and message are required.' });
-    }
-    const list = getTemplatesList();
-    const newTpl = {
-      id: `cb_tpl_${Date.now().toString(36)}`,
-      title: String(title).trim(),
-      tag: String(tag || 'Standard').trim() || 'Standard',
-      message: String(message).trim(),
-      createdAt: new Date().toISOString()
-    };
-    const updated = [newTpl, ...list];
-    saveTemplatesList(updated);
-    res.json({ success: true, template: newTpl, templates: updated });
+    const result = templateStore.createTemplate(SETTING_KEY, DEFAULT_CALLBACK_TEMPLATES, 'cb_tpl', req.body || {});
+    if (result.error) return res.status(400).json({ success: false, error: result.error });
+    res.json({ success: true, ...result });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }
 });
 
-// PUT update a callback template
 router.put('/templates/:templateId', (req, res) => {
   try {
-    const { templateId } = req.params;
-    const { title, tag, message } = req.body || {};
-    if (!String(title || '').trim() || !String(message || '').trim()) {
-      return res.status(400).json({ success: false, error: 'Template title and message are required.' });
-    }
-    const list = getTemplatesList();
-    const idx = list.findIndex((t) => t.id === templateId);
-    if (idx === -1) {
-      return res.status(404).json({ success: false, error: 'Template not found.' });
-    }
-    list[idx] = {
-      ...list[idx],
-      title: String(title).trim(),
-      tag: String(tag || list[idx].tag || 'Standard').trim(),
-      message: String(message).trim(),
-      updatedAt: new Date().toISOString()
-    };
-    saveTemplatesList(list);
-    res.json({ success: true, template: list[idx], templates: list });
+    const result = templateStore.updateTemplate(
+      SETTING_KEY,
+      DEFAULT_CALLBACK_TEMPLATES,
+      req.params.templateId,
+      req.body || {}
+    );
+    if (result.notFound) return res.status(404).json({ success: false, error: result.error });
+    if (result.error) return res.status(400).json({ success: false, error: result.error });
+    res.json({ success: true, ...result });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }
 });
 
-// DELETE remove a callback template
 router.delete('/templates/:templateId', (req, res) => {
   try {
-    const { templateId } = req.params;
-    const list = getTemplatesList();
-    const next = list.filter((t) => t.id !== templateId);
-    saveTemplatesList(next);
-    res.json({ success: true, templates: next });
+    const result = templateStore.deleteTemplate(SETTING_KEY, DEFAULT_CALLBACK_TEMPLATES, req.params.templateId);
+    res.json({ success: true, ...result });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }
 });
 
-// POST send a chosen template to a single callback customer on WhatsApp
 router.post('/:id/send-template', async (req, res) => {
   try {
-    const { id } = req.params;
-    const { templateId = '', templateTitle = 'Callback Follow-up', message, markStatus } = req.body || {};
-    if (!String(message || '').trim()) {
-      return res.status(400).json({ success: false, error: 'Message content is required.' });
-    }
-
-    const ticket = db.getAllTickets().find((t) => t.id === id);
-    if (!ticket) {
-      return res.status(404).json({ success: false, error: 'Callback request not found.' });
-    }
-
-    const customerDisplay =
-      ticket.customer_name && ticket.customer_name !== 'Customer'
-        ? ticket.customer_name
-        : 'Sir/Ma\'am';
-    const renderedMessage = String(message).replace(/\{name\}/gi, customerDisplay).trim();
-
-    const sendResult = await WhatsAppService.sendTextMessage(ticket.phone, renderedMessage, {
-      userName: ticket.customer_name || 'Customer',
-      sender: 'agent',
-      rawPayload: {
-        callbackTicketId: ticket.id,
-        templateId,
-        templateTitle
-      }
+    const result = await templateStore.sendTemplateToTicket(req.params.id, {
+      templateTitle: 'Callback Follow-up',
+      ...(req.body || {})
     });
-
-    const timestampIst = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
-    const auditEntry = `[${timestampIst}] Sent template "${templateTitle}": ${renderedMessage}`;
-    const combinedNotes = ticket.resolution_notes
-      ? `${ticket.resolution_notes}\n${auditEntry}`
-      : auditEntry;
-    const nextStatus = markStatus || (ticket.status === 'Open' ? 'In Progress' : ticket.status);
-
-    const updatedTicket = db.updateTicketStatus(ticket.id, nextStatus, combinedNotes);
-
-    res.json({
-      success: sendResult?.success !== false,
-      ticket: updatedTicket,
-      renderedMessage,
-      delivery: sendResult
-    });
+    if (result.error) return res.status(result.status).json({ success: false, error: result.error });
+    res.json(result.data);
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }

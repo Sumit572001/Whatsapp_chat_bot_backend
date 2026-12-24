@@ -279,6 +279,37 @@ const AdminUserModel = mongoose.model('AdminUser', AdminUserSchema);
 const AdminSessionModel = mongoose.model('AdminSession', AdminSessionSchema);
 const OliverDataItemModel = mongoose.model('OliverDataItem', OliverDataItemSchema);
 
+const SiteVisitSchema = new mongoose.Schema({
+  id: { type: String, unique: true },
+  visit_ref: { type: String, required: true },
+  otp: { type: String, required: true },
+  customer_name: { type: String, default: 'Customer' },
+  customer_phone: { type: String, required: true },
+  site_name: { type: String, default: 'General Site Visit' },
+  visit_date: { type: String, default: 'Date Pending' },
+  status: { type: String, default: 'OTP Generated' }, // 'OTP Generated' | 'Sent to Sales' | 'Verified'
+  assigned_sales_id: { type: String, default: null },
+  assigned_sales_name: { type: String, default: null },
+  assigned_sales_phone: { type: String, default: null },
+  sent_to_sales_at: { type: String, default: null },
+  verified_at: { type: String, default: null },
+  created_at: { type: String, default: () => new Date().toISOString() },
+  updated_at: { type: String, default: () => new Date().toISOString() }
+}, { collection: 'site_visits' });
+
+const SalesContactSchema = new mongoose.Schema({
+  id: { type: String, unique: true },
+  name: { type: String, required: true },
+  phone: { type: String, required: true },
+  site_name: { type: String, required: true },
+  role: { type: String, default: 'Site Sales Executive' },
+  created_at: { type: String, default: () => new Date().toISOString() },
+  updated_at: { type: String, default: () => new Date().toISOString() }
+}, { collection: 'sales_contacts' });
+
+const SiteVisitModel = mongoose.model('SiteVisit', SiteVisitSchema);
+const SalesContactModel = mongoose.model('SalesContact', SalesContactSchema);
+
 function hashAdminPassword(password) {
   return crypto.createHash('sha256').update('nyati_salt_2026:' + String(password)).digest('hex');
 }
@@ -303,6 +334,8 @@ const cache = {
   oliverDataItems: new Map(),
   adminUsers: new Map(),
   adminSessions: new Map(),
+  siteVisits: new Map(),
+  salesContacts: new Map(),
   isLoaded: false
 };
 
@@ -327,7 +360,9 @@ async function loadCacheFromMongo() {
       oliverChatHistory,
       oliverDataItems,
       adminUsers,
-      adminSessions
+      adminSessions,
+      siteVisits,
+      salesContacts
     ] = await Promise.all([
       UserModel.find({}).lean(),
       ConversationModel.find({}).sort({ timestamp: 1 }).lean(),
@@ -346,8 +381,16 @@ async function loadCacheFromMongo() {
       OliverChatHistoryModel.find({}).sort({ timestamp: 1 }).lean(),
       OliverDataItemModel.find({}).lean(),
       AdminUserModel.find({}).lean(),
-      AdminSessionModel.find({}).lean()
+      AdminSessionModel.find({}).lean(),
+      SiteVisitModel.find({}).sort({ created_at: -1 }).lean(),
+      SalesContactModel.find({}).sort({ created_at: -1 }).lean()
     ]);
+
+    cache.siteVisits.clear();
+    for (const sv of siteVisits) cache.siteVisits.set(sv.id, sv);
+
+    cache.salesContacts.clear();
+    for (const sc of salesContacts) cache.salesContacts.set(sc.id, sc);
 
     cache.users.clear();
     for (const u of users) cache.users.set(u.phone, u);
@@ -670,6 +713,139 @@ MahaRERA Registration No: P52100002981
       { upsert: true }
     ).catch(() => {});
     console.log('[MongoDB] Seeded 6 sample Callback Requests for Call Back section.');
+  }
+
+  // Seed 5 dummy Site Visits & OTP + 4 Site Sales Contacts once
+  if (!cache.settings.has('site_visits_demo_seeded') && cache.siteVisits.size === 0) {
+    const baseMs = Date.now();
+    const demoSalesContacts = [
+      { id: 'sc-demo-1', name: 'Amit Kulkarni', phone: '919823011122', site_name: 'Nyati Elysia Luxury Towers', role: 'Senior Site Sales Manager' },
+      { id: 'sc-demo-2', name: 'Neha Deshpande', phone: '919823022233', site_name: 'Nyati Exuberance IV', role: 'Site Sales Executive' },
+      { id: 'sc-demo-3', name: 'Saurabh Patil', phone: '919823033344', site_name: 'Nyati Elenor', role: 'Site Relationship Manager' },
+      { id: 'sc-demo-4', name: 'Kiran Joshi', phone: '919823044455', site_name: 'Nyati Emerald III', role: 'Site Sales Executive' }
+    ];
+
+    if (cache.salesContacts.size === 0) {
+      for (const sc of demoSalesContacts) {
+        const contactDoc = { ...sc, created_at: now, updated_at: now };
+        cache.salesContacts.set(contactDoc.id, contactDoc);
+        await SalesContactModel.updateOne({ id: contactDoc.id }, { $set: contactDoc }, { upsert: true }).catch(() => {});
+      }
+    }
+
+    const demoVisits = [
+      {
+        id: 'visit-demo-1',
+        visit_ref: 'SV-0001',
+        otp: '482915',
+        customer_name: 'Siddharth Rao',
+        customer_phone: '919850123401',
+        site_name: 'Nyati Elysia Luxury Towers',
+        visit_date: 'Tomorrow, 11:00 AM',
+        status: 'OTP Generated',
+        assigned_sales_id: null,
+        assigned_sales_name: null,
+        assigned_sales_phone: null,
+        sent_to_sales_at: null,
+        verified_at: null,
+        offsetMins: 20
+      },
+      {
+        id: 'visit-demo-2',
+        visit_ref: 'SV-0002',
+        otp: '739204',
+        customer_name: 'Meera Nair',
+        customer_phone: '919850123402',
+        site_name: 'Nyati Exuberance IV',
+        visit_date: 'Saturday, 4:30 PM',
+        status: 'OTP Generated',
+        assigned_sales_id: null,
+        assigned_sales_name: null,
+        assigned_sales_phone: null,
+        sent_to_sales_at: null,
+        verified_at: null,
+        offsetMins: 55
+      },
+      {
+        id: 'visit-demo-3',
+        visit_ref: 'SV-0003',
+        otp: '615839',
+        customer_name: 'Pranav Chavan',
+        customer_phone: '919850123403',
+        site_name: 'Nyati Elenor',
+        visit_date: 'Sunday, 10:30 AM',
+        status: 'OTP Generated',
+        assigned_sales_id: null,
+        assigned_sales_name: null,
+        assigned_sales_phone: null,
+        sent_to_sales_at: null,
+        verified_at: null,
+        offsetMins: 110
+      },
+      {
+        id: 'visit-demo-4',
+        visit_ref: 'SV-0004',
+        otp: '904512',
+        customer_name: 'Aditi Shah',
+        customer_phone: '919850123404',
+        site_name: 'Nyati Elysia Luxury Towers',
+        visit_date: '26 Dec, 12:00 PM',
+        status: 'Sent to Sales',
+        assigned_sales_id: 'sc-demo-1',
+        assigned_sales_name: 'Amit Kulkarni',
+        assigned_sales_phone: '919823011122',
+        sent_to_sales_at: new Date(baseMs - 90 * 60 * 1000).toISOString(),
+        verified_at: null,
+        offsetMins: 180
+      },
+      {
+        id: 'visit-demo-5',
+        visit_ref: 'SV-0005',
+        otp: '358167',
+        customer_name: 'Harshvardhan Bhosale',
+        customer_phone: '919850123405',
+        site_name: 'Nyati Emerald III',
+        visit_date: 'Yesterday, 3:00 PM',
+        status: 'Verified',
+        assigned_sales_id: 'sc-demo-4',
+        assigned_sales_name: 'Kiran Joshi',
+        assigned_sales_phone: '919823044455',
+        sent_to_sales_at: new Date(baseMs - 1500 * 60 * 1000).toISOString(),
+        verified_at: new Date(baseMs - 1200 * 60 * 1000).toISOString(),
+        offsetMins: 1600
+      }
+    ];
+
+    for (const v of demoVisits) {
+      const createdAt = new Date(baseMs - v.offsetMins * 60 * 1000).toISOString();
+      const visitDoc = {
+        id: v.id,
+        visit_ref: v.visit_ref,
+        otp: v.otp,
+        customer_name: v.customer_name,
+        customer_phone: v.customer_phone,
+        site_name: v.site_name,
+        visit_date: v.visit_date,
+        status: v.status,
+        assigned_sales_id: v.assigned_sales_id,
+        assigned_sales_name: v.assigned_sales_name,
+        assigned_sales_phone: v.assigned_sales_phone,
+        sent_to_sales_at: v.sent_to_sales_at,
+        verified_at: v.verified_at,
+        created_at: createdAt,
+        updated_at: createdAt
+      };
+      cache.siteVisits.set(visitDoc.id, visitDoc);
+      await SiteVisitModel.updateOne({ id: visitDoc.id }, { $set: visitDoc }, { upsert: true }).catch(() => {});
+    }
+
+    cache.settings.set('site_visits_demo_seeded', 'true');
+    await SystemSettingModel.updateOne(
+      { key: 'site_visits_demo_seeded' },
+      { $set: { key: 'site_visits_demo_seeded', value: 'true', updated_at: now } },
+      { upsert: true }
+    ).catch(() => {});
+    console.log('[MongoDB] Seeded 5 sample Site Visits & OTP + 4 Site Sales Contacts.');
   }
 }
 
@@ -1519,6 +1695,88 @@ const dbOperations = {
     const existing = cache.oliverDataItems.get(id);
     cache.oliverDataItems.delete(id);
     await OliverDataItemModel.deleteOne({ id });
+    return existing;
+  },
+
+  // ==================== SITE VISITS & OTP + SALES TEAM CONTACTS ====================
+  getAllSiteVisits: () => {
+    return Array.from(cache.siteVisits.values()).sort((a, b) =>
+      String(b.created_at || '').localeCompare(String(a.created_at || ''))
+    );
+  },
+  getSiteVisitById: (id) => {
+    return cache.siteVisits.get(id) || null;
+  },
+  createSiteVisit: (data) => {
+    const id = data.id || ('visit-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4));
+    const count = cache.siteVisits.size + 1;
+    const visit_ref = data.visit_ref || ('SV-' + String(count).padStart(4, '0'));
+    const otp = data.otp || String(Math.floor(100000 + Math.random() * 900000));
+    const now = new Date().toISOString();
+
+    const visit = {
+      id,
+      visit_ref,
+      otp,
+      customer_name: data.customer_name || 'Customer',
+      customer_phone: String(data.customer_phone || '').replace(/[^0-9]/g, ''),
+      site_name: data.site_name || 'General Site Visit',
+      visit_date: data.visit_date || 'Date Pending',
+      status: data.status || 'OTP Generated',
+      assigned_sales_id: null,
+      assigned_sales_name: null,
+      assigned_sales_phone: null,
+      sent_to_sales_at: null,
+      verified_at: null,
+      created_at: now,
+      updated_at: now
+    };
+
+    cache.siteVisits.set(id, visit);
+    SiteVisitModel.create(visit).catch(e => console.warn('[Mongo] Error creating site visit:', e.message));
+    return visit;
+  },
+  updateSiteVisit: (id, updates = {}) => {
+    const existing = cache.siteVisits.get(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const updated = { ...existing, ...updates, updated_at: now };
+    cache.siteVisits.set(id, updated);
+    SiteVisitModel.updateOne({ id }, { $set: updated }).catch(e => console.warn('[Mongo] Error updating site visit:', e.message));
+    return updated;
+  },
+  deleteSiteVisit: (id) => {
+    const existing = cache.siteVisits.get(id);
+    cache.siteVisits.delete(id);
+    SiteVisitModel.deleteOne({ id }).catch(e => console.warn('[Mongo] Error deleting site visit:', e.message));
+    return existing;
+  },
+
+  getAllSalesContacts: () => {
+    return Array.from(cache.salesContacts.values()).sort((a, b) =>
+      String(b.created_at || '').localeCompare(String(a.created_at || ''))
+    );
+  },
+  createSalesContact: (data) => {
+    const id = data.id || ('sc-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4));
+    const now = new Date().toISOString();
+    const contact = {
+      id,
+      name: String(data.name || '').trim(),
+      phone: String(data.phone || '').replace(/[^0-9]/g, ''),
+      site_name: String(data.site_name || '').trim(),
+      role: String(data.role || 'Site Sales Executive').trim() || 'Site Sales Executive',
+      created_at: now,
+      updated_at: now
+    };
+    cache.salesContacts.set(id, contact);
+    SalesContactModel.create(contact).catch(e => console.warn('[Mongo] Error creating sales contact:', e.message));
+    return contact;
+  },
+  deleteSalesContact: (id) => {
+    const existing = cache.salesContacts.get(id);
+    cache.salesContacts.delete(id);
+    SalesContactModel.deleteOne({ id }).catch(e => console.warn('[Mongo] Error deleting sales contact:', e.message));
     return existing;
   }
 };

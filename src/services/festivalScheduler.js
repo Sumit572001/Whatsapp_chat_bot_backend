@@ -99,13 +99,17 @@ class FestivalScheduler {
         }
 
         try {
-          await WhatsAppService.sendImageMessage(
+          await WhatsAppService.sendInteractiveButtons(
             cleanPhone,
-            festival.image_url,
             personalizedMsg,
+            [{ id: 'btn_welcome', title: 'Chat With Us' }],
+            null,
+            'Nyati Group',
             {
               userName: customerName,
               sender: 'bot',
+              mediaUrl: festival.image_url,
+              mediaUrls: festival.image_url ? [festival.image_url] : [],
               rawPayload: {
                 festivalId: festival.id,
                 festivalName: festival.name,
@@ -151,13 +155,17 @@ class FestivalScheduler {
     if (testPhone) {
       // Send test to a single target phone / simulator
       const cleanPhone = String(testPhone).trim();
-      const res = await WhatsAppService.sendImageMessage(
+      const res = await WhatsAppService.sendInteractiveButtons(
         cleanPhone,
-        festival.image_url,
         festival.greeting_message,
+        [{ id: 'btn_welcome', title: 'Chat With Us' }],
+        null,
+        'Nyati Group',
         {
           userName: 'Test User',
           sender: 'bot',
+          mediaUrl: festival.image_url,
+          mediaUrls: festival.image_url ? [festival.image_url] : [],
           rawPayload: { festivalId: festival.id, festivalName: festival.name, isTest: true }
         }
       );
