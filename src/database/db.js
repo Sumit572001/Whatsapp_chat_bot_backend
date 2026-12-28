@@ -864,6 +864,9 @@ const dbOperations = {
   isMongoConnected: () => mongoose.connection.readyState === 1,
 
   // Users
+  getAllUsers: () => {
+    return Array.from(cache.users.values());
+  },
   getUserByPhone: (phone) => {
     return cache.users.get(phone) || null;
   },
@@ -906,6 +909,9 @@ const dbOperations = {
       return existing;
     }
     return null;
+  },
+  setHumanTakeover: (phone, isTakeover) => {
+    return dbOperations.updateUserTakeover(phone, isTakeover);
   },
 
   // Conversations
@@ -962,6 +968,27 @@ const dbOperations = {
       });
     }
     return result.sort((a, b) => b.lastTimestamp.localeCompare(a.lastTimestamp));
+  },
+  getRecentConversationsList: () => {
+    const map = new Map();
+    for (const c of cache.conversations) {
+      map.set(c.phone, c);
+    }
+    const result = [];
+    for (const [phone, lastMsg] of map.entries()) {
+      const user = cache.users.get(phone) || { name: lastMsg.user_name || 'Customer', is_human_takeover: 0 };
+      const unreadCount = cache.conversations.filter(c => c.phone === phone && c.sender === 'user').length;
+      result.push({
+        phone,
+        name: user.name,
+        last_message: lastMsg.message,
+        last_sender: lastMsg.sender,
+        last_timestamp: lastMsg.timestamp,
+        is_human_takeover: user.is_human_takeover ? 1 : 0,
+        unread_count: unreadCount
+      });
+    }
+    return result.sort((a, b) => String(b.last_timestamp || '').localeCompare(String(a.last_timestamp || '')));
   },
 
   // Projects

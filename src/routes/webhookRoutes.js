@@ -47,9 +47,13 @@ router.post('/', async (req, res) => {
     const changes = entry?.changes?.[0]?.value;
 
     if (!changes || !changes.messages || changes.messages.length === 0) {
-      // Could be message status update (sent, delivered, read)
+      // Could be message status update (sent, delivered, read, failed)
       if (changes?.statuses) {
-        console.log('[Webhook Status Update]:', changes.statuses[0]?.status);
+        const statusObj = changes.statuses[0];
+        console.log('[Webhook Status Update]:', statusObj?.status);
+        if (statusObj?.status === 'failed' || statusObj?.errors) {
+          console.error('[Webhook Status Error]:', JSON.stringify(statusObj?.errors || statusObj, null, 2));
+        }
       }
       return;
     }
